@@ -20,6 +20,7 @@ const UnknownModTime = -1
 
 var (
 	ErrKeyReserved = errors.New("kevlar: reserved key")
+	ErrKeyEmpty    = errors.New("kevlar: empty key")
 )
 
 type keyValues struct {
@@ -111,8 +112,18 @@ func (kv *keyValues) valueFilename(key string) string {
 	return camino.Sanitize(key) + kv.ext
 }
 
-func (kv *keyValues) isKeyReserved(key string) bool {
-	return kv.valueFilename(key) == logRecordsFilename
+func (kv *keyValues) validateKey(key string) error {
+
+	switch key {
+	case "":
+		return ErrKeyEmpty
+	default:
+		if kv.valueFilename(key) == logRecordsFilename {
+			return ErrKeyReserved
+		}
+	}
+
+	return nil
 }
 
 func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
@@ -269,8 +280,8 @@ func (kv *keyValues) Has(key string) bool {
 }
 
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
-	if kv.isKeyReserved(key) {
-		return nil, ErrKeyReserved
+	if err := kv.validateKey(key); err != nil {
+		return nil, err
 	}
 	return kv.root.Open(kv.valueFilename(key))
 }
@@ -279,8 +290,8 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 // last time it was written. This is validated with a SHA-256 hash that
 // is stored in log
 func (kv *keyValues) Set(key string, reader io.Reader) error {
-	if kv.isKeyReserved(key) {
-		return ErrKeyReserved
+	if err := kv.validateKey(key); err != nil {
+		return err
 	}
 	buf := new(bytes.Buffer)
 	tr := io.TeeReader(reader, buf)
@@ -315,8 +326,8 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 // - Cut operation log value is added
 // - stored value is removed
 func (kv *keyValues) Cut(key string) error {
-	if kv.isKeyReserved(key) {
-		return ErrKeyReserved
+	if err := kv.validateKey(key); err != nil {
+		return err
 	}
 	if !kv.Has(key) {
 		return nil

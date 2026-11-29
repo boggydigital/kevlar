@@ -423,3 +423,35 @@ func TestKeyValues_ReservedKey_FilenameBased(t *testing.T) {
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
 }
+
+func TestKeyValues_EmptyKey(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("", strings.NewReader("empty"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyEmpty), true)
+
+	rc, err := kv.Get("")
+	testo.Error(t, err, true)
+	testo.Nil(t, rc, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyEmpty), true)
+
+	err = kv.Cut("")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyEmpty), true)
+
+	testo.EqualValues(t, kv.Len(), 0)
+	testo.EqualValues(t, kv.Has(""), false)
+
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.Nil(t, kv2, false)
+	testo.EqualValues(t, kv2.Len(), 1)
+	testo.EqualValues(t, kv2.Has("regular"), true)
+}
