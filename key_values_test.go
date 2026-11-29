@@ -2,6 +2,7 @@ package kevlar
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -346,4 +347,79 @@ func TestKeyValues_SetNil(t *testing.T) {
 	testo.Error(t, err, false)
 
 	testo.EqualValues(t, kv.Len(), 1)
+}
+
+func TestKeyValues_ReservedKey_Set(t *testing.T) {
+
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("_log", strings.NewReader("reserved"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	testo.EqualValues(t, kv.Len(), 0)
+	testo.EqualValues(t, kv.Has("_log"), false)
+
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.Nil(t, kv2, false)
+	testo.EqualValues(t, kv2.Len(), 1)
+	testo.EqualValues(t, kv2.Has("regular"), true)
+	rc, err := kv2.Get("regular")
+	testo.Error(t, err, false)
+	testo.Nil(t, rc, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, string(data), "regular")
+	testo.Error(t, rc.Close(), false)
+}
+
+func TestKeyValues_ReservedKey_GetCut(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+
+	rc, err := kv.Get("_log")
+	testo.Error(t, err, true)
+	testo.Nil(t, rc, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	err = kv.Cut("_log")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.Nil(t, kv2, false)
+	testo.EqualValues(t, kv2.Len(), 1)
+	testo.EqualValues(t, kv2.Has("regular"), true)
+}
+
+func TestKeyValues_ReservedKey_FilenameBased(t *testing.T) {
+
+	kv, err := New(filepath.Join(t.TempDir(), testDir), "")
+	testo.Error(t, err, false)
+
+	err = kv.Set("_log.gob", strings.NewReader("fine"))
+	testo.Error(t, err, false)
+
+	err = kv.Set("_log", strings.NewReader("also fine"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 2)
+
+	kv2, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	testo.Error(t, err, false)
+
+	err = kv2.Set("_log", strings.NewReader("sneaky"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
 }
