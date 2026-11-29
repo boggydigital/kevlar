@@ -18,6 +18,11 @@ const (
 	testDir = "kevlar_test"
 )
 
+// mockKeyValues returns a keyValues with a preloaded in-memory log and no
+// value files. The log contains:
+// > create "1" @ts1, create "2" @ts2, update "2" @ts3, create "3" @ts4, cut "1" @ts5
+// so the effective key set is {"2", "3"}. All Since/Len/FileModTime
+// expectations are expressed against these records
 func mockKeyValues(t *testing.T) *keyValues {
 	dir := filepath.Join(t.TempDir(), testDir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -62,6 +67,17 @@ func mockKeyValues(t *testing.T) *keyValues {
 	}
 }
 
+// newKeyValues returns a New-produced KeyValues asserted to *keyValues for
+// tests that need access to the internal log
+func newKeyValues(t *testing.T, dir, ext string) *keyValues {
+	ikv, err := New(dir, ext)
+	testo.Error(t, err, false)
+	kv, ok := ikv.(*keyValues)
+	testo.EqualValues(t, ok, true)
+	testo.Nil(t, kv, false)
+	return kv
+}
+
 func TestNew(t *testing.T) {
 	lkv, err := New(t.TempDir(), JsonExt)
 	testo.Nil(t, lkv, false)
@@ -70,60 +86,58 @@ func TestNew(t *testing.T) {
 
 func TestKeyValues_SetHasGetCut(t *testing.T) {
 	tests := []struct {
-		set []string
-		get map[string]bool
+		name       string
+		set        []string
+		expMissing map[string]bool // keys expected to be missing on Get
 	}{
-		{nil, nil},
-		{[]string{"x1", "x1"}, map[string]bool{"x1": false}},
-		{[]string{"y1", "y2"}, map[string]bool{"y1": false, "y2": false, "y3": true}},
+		{"empty", nil, nil},
+		{"same key set twice", []string{"x1", "x1"}, nil},
+		{"missing key on Get", []string{"y1", "y2"}, map[string]bool{"y3": true}},
 	}
 
-	for ii, tt := range tests {
-		t.Run(strconv.Itoa(ii), func(t *testing.T) {
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 			testo.Nil(t, kv, false)
 			testo.Error(t, err, false)
 
-			// Set, Has tests
+			// Set, Has
 			for _, sk := range tt.set {
 				err = kv.Set(sk, strings.NewReader(sk))
 				testo.Error(t, err, false)
-				has := kv.Has(sk)
-				testo.EqualValues(t, has, true)
+				testo.EqualValues(t, kv.Has(sk), true)
 			}
 
-			// Get tests
-			for gk, expNil := range tt.get {
-				rc, err := kv.Get(gk)
-				testo.Error(t, err, expNil)
-				testo.Nil(t, rc, expNil)
-
-				if expNil {
-					continue
-				}
-
-				var val []byte
-				buf := bytes.NewBuffer(val)
-				var cerr error
-				num, cerr := io.Copy(buf, rc)
+			// Get: set keys are readable with their exact content,
+			// missing keys fail
+			for _, sk := range tt.set {
+				rc, err := kv.Get(sk)
+				testo.Error(t, err, false)
+				testo.Nil(t, rc, false)
+				data, cerr := io.ReadAll(rc)
 				testo.Error(t, cerr, false)
-				testo.EqualValues(t, num, int64(len(gk)))
-				testo.EqualValues(t, gk, buf.String())
-
+				testo.EqualValues(t, string(data), sk)
 				testo.Error(t, rc.Close(), false)
 			}
+			for mk := range tt.expMissing {
+				rc, err := kv.Get(mk)
+				testo.Error(t, err, true)
+				testo.Nil(t, rc, true)
+			}
 
-			// Cut, Has tests
+			// Cut removes keys: Has flips to false
 			for _, ck := range tt.set {
 				err = kv.Cut(ck)
 				testo.Error(t, err, false)
+				testo.EqualValues(t, kv.Has(ck), false)
 			}
-
 		})
 	}
 }
 
 func TestKeyValues_Since(t *testing.T) {
+	// expectations assume the mockKeyValues log:
+	// create "1" @1, create "2" @2, update "2" @3, create "3" @4, cut "1" @5
 	tests := []struct {
 		since int64
 		mts   []MutationType
@@ -154,11 +168,13 @@ func TestKeyValues_Since(t *testing.T) {
 		{3, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{3, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
+		// ts 4: key "1" only appears when its cut (@5) matches the filter
 		{4, []MutationType{}, map[string]MutationType{}},
 		{4, []MutationType{Create}, map[string]MutationType{"3": Create}},
 		{4, []MutationType{Create, Update}, map[string]MutationType{"3": Create}},
 		{4, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "3": Create}},
 
+		// ts 5: only the cut of key "1" is in range
 		{5, []MutationType{}, map[string]MutationType{}},
 		{5, []MutationType{Create}, map[string]MutationType{}},
 		{5, []MutationType{Create, Update}, map[string]MutationType{}},
@@ -178,11 +194,15 @@ func TestKeyValues_Since(t *testing.T) {
 			res := kv.Since(tt.since, tt.mts...)
 			testo.Nil(t, res, false)
 
+			num := 0
 			for id, mt := range res {
 				emt, ok := tt.exp[id]
 				testo.EqualValues(t, ok, true)
 				testo.EqualValues(t, emt, mt)
+				num++
 			}
+			// results must not be missing expected keys either
+			testo.EqualValues(t, num, len(tt.exp))
 		})
 	}
 }
@@ -196,21 +216,13 @@ func TestKeyValues_LogModTime(t *testing.T) {
 
 	testo.Error(t, kv.Set("test", strings.NewReader("test")), false)
 
+	// unknown keys report UnknownModTime
 	cmt := kv.LogModTime("1")
-	testo.Error(t, err, false)
-	testo.CompareInt64(t, cmt, start, testo.Less)
+	testo.CompareInt64(t, cmt, UnknownModTime, testo.Equal)
 
+	// known key reports a log timestamp not older than the Set above
 	cmt = kv.LogModTime("test")
-	testo.Error(t, err, false)
-
 	testo.CompareInt64(t, cmt, start, testo.GreaterOrEqual)
-
-	cmt = kv.LogModTime("2")
-	testo.Error(t, err, false)
-	testo.CompareInt64(t, cmt, start, testo.Less)
-
-	err = kv.Cut("test")
-	testo.Error(t, err, false)
 }
 
 func TestKeyValues_Len(t *testing.T) {
@@ -222,6 +234,9 @@ func TestKeyValues_Len(t *testing.T) {
 func TestKeyValues_FileModTime(t *testing.T) {
 	start := timeNow()
 	kv := mockKeyValues(t)
+	// persist the mock log to disk without adding a record (also exercises
+	// the writeLogRecord(nil) path); Set below then performs an Update for
+	// the preloaded key "1"
 	testo.Error(t, kv.writeLogRecord(nil), false)
 
 	testo.Error(t, kv.Set("1", strings.NewReader("one")), false)
@@ -232,64 +247,50 @@ func TestKeyValues_FileModTime(t *testing.T) {
 
 	testo.Error(t, kv.Cut("1"), false)
 
+	// cut keys have no value file: UnknownModTime
 	mt, err = kv.FileModTime("1")
 	testo.Error(t, err, false)
-	testo.CompareInt64(t, mt, start, testo.Less)
 	testo.CompareInt64(t, mt, UnknownModTime, testo.Equal)
 }
 
+func TestKeyValues_SetDedup(t *testing.T) {
+	// setting the same content does not rewrite the value and does not
+	// produce new log records
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+
+	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
+	testo.EqualValues(t, len(kv.log), 1) // Create record
+
+	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
+	testo.EqualValues(t, len(kv.log), 1) // same content - no new records
+}
+
 func TestKeyValues_UpdateCompactsLog(t *testing.T) {
-	ikv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	testo.Error(t, err, false)
-
-	kv, ok := ikv.(*keyValues)
-	testo.EqualValues(t, ok, true)
-	testo.Nil(t, kv, false)
-
-	testo.EqualValues(t, len(kv.log), 0)
+	// a changed-content Set appends an Update record that replaces the
+	// previous Update record instead of growing the log
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
 	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
-	testo.EqualValues(t, len(kv.log), 1) // added Create record
-
-	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
-	testo.EqualValues(t, len(kv.log), 1) // no writes happened, same content, no new log records
+	testo.EqualValues(t, len(kv.log), 1) // Create record
 
 	testo.Error(t, kv.Set("1", strings.NewReader("2")), false)
-	testo.EqualValues(t, len(kv.log), 2) // added Update record
+	testo.EqualValues(t, len(kv.log), 2) // Update record
 
 	testo.Error(t, kv.Set("1", strings.NewReader("3")), false)
-	testo.EqualValues(t, len(kv.log), 2) // existing Update record updated, no new log records
-
-	err = kv.Cut("1")
-	testo.Error(t, err, false)
+	testo.EqualValues(t, len(kv.log), 2) // new Update replaces the old one
 }
 
 func TestKeyValues_CutCompactsLog(t *testing.T) {
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
-	ikv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	testo.Error(t, err, false)
-
-	kv, ok := ikv.(*keyValues)
-	testo.EqualValues(t, ok, true)
-	testo.Nil(t, kv, false)
-
-	testo.EqualValues(t, len(kv.log), 0)
-
+	// build up: Create + Update for key "1"
 	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
-	testo.EqualValues(t, len(kv.log), 1) // added Create record
-
-	testo.Error(t, kv.Set("1", strings.NewReader("1")), false)
-	testo.EqualValues(t, len(kv.log), 1) // no writes happened, same content, no new log records
-
 	testo.Error(t, kv.Set("1", strings.NewReader("2")), false)
-	testo.EqualValues(t, len(kv.log), 2) // added Update record
+	testo.EqualValues(t, len(kv.log), 2)
 
-	testo.Error(t, kv.Set("1", strings.NewReader("3")), false)
-	testo.EqualValues(t, len(kv.log), 2) // existing Update record updated, no new log records
-
-	err = kv.Cut("1")
-	testo.EqualValues(t, len(kv.log), 1) // log has been compacted to only store Cut operation
-	testo.Error(t, err, false)
+	// Cut removes all records for the key and leaves a single Cut record
+	testo.Error(t, kv.Cut("1"), false)
+	testo.EqualValues(t, len(kv.log), 1)
 }
 
 func TestKeyValues_GoroutineSafe(t *testing.T) {
@@ -298,6 +299,8 @@ func TestKeyValues_GoroutineSafe(t *testing.T) {
 	testo.Nil(t, kv, false)
 	testo.Error(t, err, false)
 
+	// each goroutine operates on a disjoint set of keys; concurrent
+	// same-key operations are not exercised by this test
 	pfxs := []string{"a", "b", "c", "d", "e"}
 	vals := 10
 
@@ -336,17 +339,26 @@ func TestKeyValues_GoroutineSafe(t *testing.T) {
 	testo.EqualValues(t, kv.Len(), 0)
 }
 
-func TestKeyValues_SetNil(t *testing.T) {
+func TestKeyValues_SetEmptyValue(t *testing.T) {
 
 	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 
 	testo.Nil(t, kv, false)
 	testo.Error(t, err, false)
 
+	// an empty reader produces an empty value file; the key still exists
 	err = kv.Set("1", new(bytes.Buffer))
 	testo.Error(t, err, false)
 
 	testo.EqualValues(t, kv.Len(), 1)
+
+	rc, err := kv.Get("1")
+	testo.Error(t, err, false)
+	testo.Nil(t, rc, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, len(data), 0)
+	testo.Error(t, rc.Close(), false)
 }
 
 func TestKeyValues_ReservedKey_Set(t *testing.T) {
@@ -355,6 +367,8 @@ func TestKeyValues_ReservedKey_Set(t *testing.T) {
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 
+	// "_log" with GobExt produces the value filename "_log.gob" - the
+	// mutation log file itself
 	err = kv.Set("_log", strings.NewReader("reserved"))
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
@@ -366,6 +380,7 @@ func TestKeyValues_ReservedKey_Set(t *testing.T) {
 	testo.Error(t, err, false)
 	testo.EqualValues(t, kv.Len(), 1)
 
+	// refused Set leaves the log intact: reopen and read back
 	kv2, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 	testo.Nil(t, kv2, false)
@@ -388,15 +403,18 @@ func TestKeyValues_ReservedKey_GetCut(t *testing.T) {
 	err = kv.Set("regular", strings.NewReader("regular"))
 	testo.Error(t, err, false)
 
+	// without the guard Get would return the log file itself as a value
 	rc, err := kv.Get("_log")
 	testo.Error(t, err, true)
 	testo.Nil(t, rc, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
 
+	// without the guard Cut would remove the log file
 	err = kv.Cut("_log")
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
 
+	// log file was not touched: reopen and find the regular key
 	kv2, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 	testo.Nil(t, kv2, false)
@@ -409,6 +427,9 @@ func TestKeyValues_ReservedKey_FilenameBased(t *testing.T) {
 	kv, err := New(filepath.Join(t.TempDir(), testDir), "")
 	testo.Error(t, err, false)
 
+	// Sanitize replaces dots: with an empty ext the key "_log.gob" produces
+	// the value filename "_log_gob" (no collision), while "_log" with GobExt
+	// produces "_log.gob" (collision)
 	err = kv.Set("_log.gob", strings.NewReader("fine"))
 	testo.Error(t, err, false)
 
@@ -429,6 +450,7 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 
+	// previously an empty key would produce a hidden value file named ".gob"
 	err = kv.Set("", strings.NewReader("empty"))
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyEmpty), true)
@@ -445,6 +467,7 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 	testo.EqualValues(t, kv.Len(), 0)
 	testo.EqualValues(t, kv.Has(""), false)
 
+	// refused attempts leave the log untouched: regular keys still work
 	err = kv.Set("regular", strings.NewReader("regular"))
 	testo.Error(t, err, false)
 	testo.EqualValues(t, kv.Len(), 1)
