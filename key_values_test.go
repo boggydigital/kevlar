@@ -478,3 +478,69 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 	testo.EqualValues(t, kv2.Len(), 1)
 	testo.EqualValues(t, kv2.Has("regular"), true)
 }
+
+func TestKeyValues_KeyCollision_Set(t *testing.T) {
+
+	// Sanitize maps "a/b", "a\b", "a:b", "a b", "a,b" and the literal "a_b"
+	// all onto the same value filename "a_b.gob" - the first key stored owns
+	// the filename and all others must be refused
+	collidingKeys := []string{"a\\b", "a:b", "a b", "a,b", "a_b"}
+
+	for _, first := range []string{"a/b", "a_b"} {
+		t.Run("first "+first, func(t *testing.T) {
+			kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+			testo.Error(t, err, false)
+
+			err = kv.Set(first, strings.NewReader("one"))
+			testo.Error(t, err, false)
+
+			for _, ck := range collidingKeys {
+				if ck == first {
+					continue
+				}
+				err = kv.Set(ck, strings.NewReader("two"))
+				testo.Error(t, err, true)
+				testo.EqualValues(t, errors.Is(err, ErrKeyCollision), true)
+			}
+
+			// first key content is intact and it is the only stored key
+			rc, err := kv.Get(first)
+			testo.Error(t, err, false)
+			data, err := io.ReadAll(rc)
+			testo.Error(t, err, false)
+			testo.EqualValues(t, string(data), "one")
+			testo.Error(t, rc.Close(), false)
+			testo.EqualValues(t, kv.Len(), 1)
+		})
+	}
+}
+
+func TestKeyValues_KeyCollision_CutFreesName(t *testing.T) {
+
+	// cutting the owning key removes its value file and frees the value
+	// filename for reuse by a colliding key
+	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("a/b", strings.NewReader("one"))
+	testo.Error(t, err, false)
+
+	err = kv.Set("a_b", strings.NewReader("two"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyCollision), true)
+
+	err = kv.Cut("a/b")
+	testo.Error(t, err, false)
+
+	err = kv.Set("a_b", strings.NewReader("two"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+	testo.EqualValues(t, kv.Has("a/b"), false)
+
+	rc, err := kv.Get("a_b")
+	testo.Error(t, err, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, string(data), "two")
+	testo.Error(t, rc.Close(), false)
+}

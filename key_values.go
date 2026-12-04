@@ -19,8 +19,9 @@ import (
 const UnknownModTime = -1
 
 var (
-	ErrKeyReserved = errors.New("kevlar: reserved key")
-	ErrKeyEmpty    = errors.New("kevlar: empty key")
+	ErrKeyReserved  = errors.New("kevlar: reserved key")
+	ErrKeyEmpty     = errors.New("kevlar: empty key")
+	ErrKeyCollision = errors.New("kevlar: key collision")
 )
 
 type keyValues struct {
@@ -121,9 +122,25 @@ func (kv *keyValues) validateKey(key string) error {
 		if kv.valueFilename(key) == logRecordsFilename {
 			return ErrKeyReserved
 		}
+		if kv.isValueNameTaken(key) {
+			return ErrKeyCollision
+		}
 	}
 
 	return nil
+}
+
+// isValueNameTaken reports whether the value filename for this key is
+// already owned by a different key that is currently stored. Sanitize maps
+// many distinct keys onto the same filename and Cut frees the filename
+func (kv *keyValues) isValueNameTaken(key string) bool {
+	name := kv.valueFilename(key)
+	for existing := range kv.keys() {
+		if existing != key && kv.valueFilename(existing) == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
