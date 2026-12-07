@@ -164,7 +164,7 @@ func (kv *keyValues) releaseStoreLock() {
 }
 
 // reconcile cleans up files left behind by interrupted operations:
-// - ".new" temp files from a crashed write
+// - ".new" temp files this store creates (value temp files and the log temp file) from a crashed write
 // - value files with no alive log record (a crashed Set wrote the value, but never wrote the log record)
 // Files with an alive log record are never touched, and files that don't
 // look like value files (e.g. user data) are left alone
@@ -185,8 +185,14 @@ func (kv *keyValues) reconcile() error {
 			continue
 		}
 		if strings.HasSuffix(name, newExt) {
-			if err := kv.root.Remove(name); err != nil {
-				return err
+			// only delete temp files this store creates: value temp files
+			// (<value filename>.new) and the log temp file
+			stem := strings.TrimSuffix(name, newExt)
+			if name == logRecordsFilename+newExt ||
+				(kv.ext != "" && strings.HasSuffix(stem, kv.ext)) {
+				if err := kv.root.Remove(name); err != nil {
+					return err
+				}
 			}
 			continue
 		}

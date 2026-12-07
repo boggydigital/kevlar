@@ -655,6 +655,9 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	// user data file (not a value file)
 	err = os.WriteFile(filepath.Join(dir, "user.txt"), []byte("data"), 0644)
 	testo.Error(t, err, false)
+	// user data file with a ".new" suffix: not a temp file this store creates
+	err = os.WriteFile(filepath.Join(dir, "user.new"), []byte("data"), 0644)
+	testo.Error(t, err, false)
 
 	kv2, err := New(dir, GobExt)
 	testo.Nil(t, kv2, false)
@@ -668,6 +671,8 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	_, err = os.Stat(filepath.Join(dir, "regular.gob"))
 	testo.Error(t, err, false)
 	_, err = os.Stat(filepath.Join(dir, "user.txt"))
+	testo.Error(t, err, false)
+	_, err = os.Stat(filepath.Join(dir, "user.new"))
 	testo.Error(t, err, false)
 	testo.EqualValues(t, kv2.Has("regular"), true)
 }
