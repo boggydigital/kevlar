@@ -638,7 +638,9 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 
 	// a crashed Set leaves an orphan value file (no log record); a crashed
-	// write leaves a ".new" temp file; user data files are left alone
+	// write leaves a ".new" temp file; the store owns the directory, so
+	// ext-suffixed files with no alive record are deleted, while files that
+	// don't look like store files are left alone
 	kv, err := New(dir, GobExt)
 	testo.Nil(t, kv, false)
 	testo.Error(t, err, false)

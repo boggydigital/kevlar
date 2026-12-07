@@ -39,7 +39,10 @@ type keyValues struct {
 }
 
 // New connects a new local key value storage at the specified directory
-// and will use specified extension for the value files
+// and will use specified extension for the value files. The store owns the
+// directory: at startup it removes files with no alive log record (orphan
+// value files from a crashed Set) and temp files left behind by interrupted
+// writes, so backups and other data should live outside the store directory
 func New(dir, ext string) (KeyValues, error) {
 
 	// make sure dir we're connecting to exists
@@ -166,8 +169,8 @@ func (kv *keyValues) releaseStoreLock() {
 // reconcile cleans up files left behind by interrupted operations:
 // - ".new" temp files this store creates (value temp files and the log temp file) from a crashed write
 // - value files with no alive log record (a crashed Set wrote the value, but never wrote the log record)
-// Files with an alive log record are never touched, and files that don't
-// look like value files (e.g. user data) are left alone
+// The store owns the directory: files with no alive record are deleted here.
+// Backups and other data should live outside the store directory
 func (kv *keyValues) reconcile() error {
 	entries, err := os.ReadDir(kv.dir)
 	if err != nil {
