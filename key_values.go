@@ -451,7 +451,14 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	if err := kv.validateKey(key); err != nil {
 		return nil, err
 	}
-	return kv.root.Open(kv.valueFilename(key))
+	rc, err := kv.root.Open(kv.valueFilename(key))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrKeyNotFound
+		}
+		return nil, err
+	}
+	return rc, nil
 }
 
 // Verify compares the current value file hash with the hash recorded in the

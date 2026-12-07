@@ -728,3 +728,26 @@ func TestKeyValues_NilReader(t *testing.T) {
 	testo.Error(t, err, false)
 	testo.EqualValues(t, kv.Len(), 1)
 }
+
+func TestKeyValues_GetNotFound(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+
+	// missing key: ErrKeyNotFound, not a raw os error
+	rc, err := kv.Get("absent")
+	testo.Nil(t, rc, true)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
+
+	// missing after cut: same
+	err = kv.Set("k", strings.NewReader("v"))
+	testo.Error(t, err, false)
+	err = kv.Cut("k")
+	testo.Error(t, err, false)
+	rc, err = kv.Get("k")
+	testo.Nil(t, rc, true)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
+}
