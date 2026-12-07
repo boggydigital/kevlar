@@ -265,8 +265,8 @@ func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
 		return err
 	}
 
-	if _, err = kv.root.Stat(newName); os.IsNotExist(err) {
-		return nil
+	if _, err = kv.root.Stat(newName); err != nil {
+		return err
 	}
 
 	if err = kv.root.Rename(newName, name); err != nil {
