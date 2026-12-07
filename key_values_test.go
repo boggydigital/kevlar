@@ -544,3 +544,44 @@ func TestKeyValues_KeyCollision_CutFreesName(t *testing.T) {
 	testo.EqualValues(t, string(data), "two")
 	testo.Error(t, rc.Close(), false)
 }
+
+func TestKeyValues_ConcurrentSameKey(t *testing.T) {
+	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+	ikv, ok := kv.(*keyValues)
+	testo.EqualValues(t, ok, true)
+
+	// 8 goroutines write distinct contents to the same key; every Set must
+	// serialize, so the log ends with exactly one Create and one compacted
+	// Update record
+	const goroutines = 8
+	const iterations = 10
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				err := kv.Set("key", strings.NewReader(strconv.Itoa(i*iterations+j)))
+				testo.Error(t, err, false)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	testo.EqualValues(t, len(ikv.log), 2)
+
+	// re-setting the content found on disk must be a no-op: the log hash
+	// must match the file on disk, otherwise dedup would serve stale data
+	rc, err := kv.Get("key")
+	testo.Error(t, err, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.Error(t, rc.Close(), false)
+
+	n := len(ikv.log)
+	err = kv.Set("key", strings.NewReader(string(data)))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, len(ikv.log), n)
+}

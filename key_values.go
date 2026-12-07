@@ -135,7 +135,7 @@ func (kv *keyValues) validateKey(key string) error {
 // many distinct keys onto the same filename and Cut frees the filename
 func (kv *keyValues) isValueNameTaken(key string) bool {
 	name := kv.valueFilename(key)
-	for existing := range kv.keys() {
+	for existing := range kv.keysLocked() {
 		if existing != key && kv.valueFilename(existing) == name {
 			return true
 		}
@@ -182,13 +182,23 @@ func (kv *keyValues) createLogRecord(key string, hash []byte) error {
 		Hash: hash,
 	}
 
-	return kv.writeLogRecord(rec)
+	// build a new log rather than appending in place, so a failed write
+	// leaves kv.log untouched (disk and memory stay consistent)
+	newLog := make(logRecords, 0, len(kv.log)+1)
+	newLog = append(newLog, kv.log...)
+	newLog = append(newLog, rec)
+	if err := kv.writeLogRecords(newLog); err != nil {
+		return err
+	}
+	kv.log = newLog
+	return nil
 }
 
 // updateLogRecord removes all existing log records of type Update and
 // appends a new Update log record
 func (kv *keyValues) updateLogRecord(key string, hash []byte) error {
-	kv.mtx.Lock()
+	// build a new log rather than mutating kv.log in place, so a failed
+	// write leaves kv.log untouched (disk and memory stay consistent)
 	compactedLogRecords := make(logRecords, 0, len(kv.log))
 	for _, lr := range kv.log {
 		if lr.Id == key && lr.Mt == Update {
@@ -197,23 +207,26 @@ func (kv *keyValues) updateLogRecord(key string, hash []byte) error {
 		compactedLogRecords = append(compactedLogRecords, lr)
 	}
 
-	kv.log = compactedLogRecords
-	kv.mtx.Unlock()
-
 	updLr := &logRecord{
 		Id:   key,
 		Ts:   timeNow(),
 		Mt:   Update,
 		Hash: hash,
 	}
+	compactedLogRecords = append(compactedLogRecords, updLr)
 
-	return kv.writeLogRecord(updLr)
+	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
+		return err
+	}
+	kv.log = compactedLogRecords
+	return nil
 }
 
 // cutLogRecord removes all existing log records (any type) for this key and
 // appends a new Cut log record
 func (kv *keyValues) cutLogRecord(key string) error {
-	kv.mtx.Lock()
+	// build a new log rather than mutating kv.log in place, so a failed
+	// write leaves kv.log untouched (disk and memory stay consistent)
 	compactedLogRecords := make(logRecords, 0, len(kv.log))
 	for _, lr := range kv.log {
 		if lr.Id == key {
@@ -222,41 +235,53 @@ func (kv *keyValues) cutLogRecord(key string) error {
 		compactedLogRecords = append(compactedLogRecords, lr)
 	}
 
-	kv.log = compactedLogRecords
-	kv.mtx.Unlock()
-
 	rec := &logRecord{
 		Id: key,
 		Ts: timeNow(),
 		Mt: Cut,
 	}
+	compactedLogRecords = append(compactedLogRecords, rec)
 
-	return kv.writeLogRecord(rec)
-}
-
-func (kv *keyValues) writeLogRecord(rec *logRecord) error {
-
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
-	if rec != nil {
-		kv.log = append(kv.log, rec)
-	}
-
-	buf := new(bytes.Buffer)
-	if err := gob.NewEncoder(buf).Encode(kv.log); err != nil {
+	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-
-	if err := kv.writeAtomically(logRecordsFilename, buf); err != nil {
-		return err
-	}
-
+	kv.log = compactedLogRecords
 	return nil
 }
 
+// writeLogRecord appends a record to the log and writes it. Used by tests
+// that need to force a log write without changing records; all other
+// callers hold the mutex and use writeLogRecords
+func (kv *keyValues) writeLogRecord(rec *logRecord) error {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	if rec == nil {
+		return kv.writeLogRecords(kv.log)
+	}
+	// build a new log rather than appending in place, so a failed write
+	// leaves kv.log untouched (disk and memory stay consistent)
+	newLog := make(logRecords, 0, len(kv.log)+1)
+	newLog = append(newLog, kv.log...)
+	newLog = append(newLog, rec)
+	if err := kv.writeLogRecords(newLog); err != nil {
+		return err
+	}
+	kv.log = newLog
+	return nil
+}
+
+// writeLogRecords writes the given records atomically. Caller must hold kv.mtx
+func (kv *keyValues) writeLogRecords(records logRecords) error {
+	buf := new(bytes.Buffer)
+	if err := gob.NewEncoder(buf).Encode(records); err != nil {
+		return err
+	}
+	return kv.writeAtomically(logRecordsFilename, buf)
+}
+
 func (kv *keyValues) currentHash(key string) []byte {
-	for ii := len(kv.log) - 1; ii >= 0; ii-- {
-		if lr := kv.log[ii]; lr.Id == key {
+	for _, lr := range slices.Backward(kv.log) {
+		if lr.Id == key {
 			// that should work even if the log record is Cut type
 			return lr.Hash
 		}
@@ -265,7 +290,7 @@ func (kv *keyValues) currentHash(key string) []byte {
 	return nil
 }
 
-func (kv *keyValues) keys() map[string]any {
+func (kv *keyValues) keysLocked() map[string]any {
 	keys := make(map[string]any)
 
 	for _, lr := range kv.log {
@@ -280,14 +305,18 @@ func (kv *keyValues) keys() map[string]any {
 }
 
 func (kv *keyValues) Len() int {
-	return len(kv.keys())
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	return len(kv.keysLocked())
 }
 
 func (kv *keyValues) Keys() iter.Seq[string] {
-	return maps.Keys(kv.keys())
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	return maps.Keys(kv.keysLocked())
 }
 
-func (kv *keyValues) Has(key string) bool {
+func (kv *keyValues) hasLocked(key string) bool {
 	for _, lr := range kv.log {
 		if lr.Id == key && lr.Mt != Cut {
 			return true
@@ -296,7 +325,15 @@ func (kv *keyValues) Has(key string) bool {
 	return false
 }
 
+func (kv *keyValues) Has(key string) bool {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	return kv.hasLocked(key)
+}
+
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
 	if err := kv.validateKey(key); err != nil {
 		return nil, err
 	}
@@ -307,6 +344,8 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 // last time it was written. This is validated with a SHA-256 hash that
 // is stored in log
 func (kv *keyValues) Set(key string, reader io.Reader) error {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
 	if err := kv.validateKey(key); err != nil {
 		return err
 	}
@@ -325,16 +364,14 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		return nil
 	}
 
-	kv.mtx.Lock()
 	if err = kv.writeAtomically(kv.valueFilename(key), buf); err != nil {
-		kv.mtx.Unlock()
 		return err
 	}
-	kv.mtx.Unlock()
 
-	if kv.Has(key) {
+	switch kv.hasLocked(key) {
+	case true:
 		return kv.updateLogRecord(key, hash)
-	} else {
+	default:
 		return kv.createLogRecord(key, hash)
 	}
 }
@@ -343,10 +380,12 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 // - Cut operation log value is added
 // - stored value is removed
 func (kv *keyValues) Cut(key string) error {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
 	if err := kv.validateKey(key); err != nil {
 		return err
 	}
-	if !kv.Has(key) {
+	if !kv.hasLocked(key) {
 		return nil
 	}
 
@@ -361,6 +400,8 @@ func (kv *keyValues) Cut(key string) error {
 }
 
 func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType] {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
 	results := make(map[string]MutationType)
 	for _, lr := range kv.log {
 		if lr.Ts >= ts && slices.Contains(mts, lr.Mt) {
@@ -371,6 +412,8 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, Muta
 }
 
 func (kv *keyValues) LogModTime(key string) int64 {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
 	for ii := len(kv.log) - 1; ii >= 0; ii-- {
 		if lr := kv.log[ii]; lr.Id == key {
 			return lr.Ts

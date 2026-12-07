@@ -18,4 +18,4 @@ jobs:
     - name: Get dependencies
       run: go get -t ./...
     - name: Test
-      run: go test . -v
+      run: go test -race . -v
