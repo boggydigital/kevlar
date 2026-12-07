@@ -27,6 +27,7 @@ var (
 	ErrStoreLocked   = errors.New("kevlar: store locked by another instance")
 	ErrKeyNotFound   = errors.New("kevlar: key not found")
 	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
+	ErrNilReader     = errors.New("kevlar: nil reader")
 )
 
 type keyValues struct {
@@ -507,6 +508,9 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	}
 	if err := kv.validateKey(key); err != nil {
 		return err
+	}
+	if reader == nil {
+		return ErrNilReader
 	}
 	buf := new(bytes.Buffer)
 	tr := io.TeeReader(reader, buf)

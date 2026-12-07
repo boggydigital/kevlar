@@ -711,3 +711,20 @@ func TestKeyValues_Verify(t *testing.T) {
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
 }
+
+func TestKeyValues_NilReader(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+
+	// a nil reader is a programmer error: return an error, not a panic
+	err = kv.Set("k", nil)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrNilReader), true)
+
+	// refused attempts leave the log untouched: regular keys still work
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+}
