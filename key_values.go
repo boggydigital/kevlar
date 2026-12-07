@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -20,13 +21,16 @@ import (
 const UnknownModTime = -1
 
 var (
-	ErrKeyReserved  = errors.New("kevlar: reserved key")
-	ErrKeyEmpty     = errors.New("kevlar: empty key")
-	ErrKeyCollision = errors.New("kevlar: key collision")
-	ErrStoreLocked  = errors.New("kevlar: store locked by another instance")
+	ErrKeyReserved   = errors.New("kevlar: reserved key")
+	ErrKeyEmpty      = errors.New("kevlar: empty key")
+	ErrKeyCollision  = errors.New("kevlar: key collision")
+	ErrStoreLocked   = errors.New("kevlar: store locked by another instance")
+	ErrKeyNotFound   = errors.New("kevlar: key not found")
+	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
 )
 
 type keyValues struct {
+	dir      string
 	ext      string
 	root     *os.Root
 	lockFile *os.File
@@ -59,20 +63,36 @@ func New(dir, ext string) (KeyValues, error) {
 	}
 
 	kv := &keyValues{
+		dir:      dir,
 		ext:      ext,
 		root:     root,
 		lockFile: lockFile,
 		mtx:      new(sync.Mutex),
 	}
 
-	if err = kv.loadLogRecords(); os.IsNotExist(err) {
-		// do nothing, connecting to an empty key value store
-	} else if err != nil {
+	// hold the store lock through the load and reconcile pass so no other
+	// instance can be mid-mutation while we clean up
+	if err = kv.acquireStoreLock(); err != nil {
 		lockFile.Close()
 		root.Close()
 		return nil, err
 	}
 
+	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
+		kv.releaseStoreLock()
+		lockFile.Close()
+		root.Close()
+		return nil, err
+	}
+
+	if err = kv.reconcile(); err != nil {
+		kv.releaseStoreLock()
+		lockFile.Close()
+		root.Close()
+		return nil, err
+	}
+
+	kv.releaseStoreLock()
 	return kv, nil
 }
 
@@ -143,6 +163,42 @@ func (kv *keyValues) releaseStoreLock() {
 	kv.mtx.Unlock()
 }
 
+// reconcile cleans up files left behind by interrupted operations:
+// - ".new" temp files from a crashed write
+// - value files with no alive log record (a crashed Set wrote the value, but never wrote the log record)
+// Files with an alive log record are never touched, and files that don't
+// look like value files (e.g. user data) are left alone
+func (kv *keyValues) reconcile() error {
+	entries, err := os.ReadDir(kv.dir)
+	if err != nil {
+		return err
+	}
+
+	owned := make(map[string]bool)
+	for key := range kv.keysLocked() {
+		owned[kv.valueFilename(key)] = true
+	}
+
+	for _, e := range entries {
+		name := e.Name()
+		if name == lockFilename || name == logRecordsFilename {
+			continue
+		}
+		if strings.HasSuffix(name, newExt) {
+			if err := kv.root.Remove(name); err != nil {
+				return err
+			}
+			continue
+		}
+		if kv.ext != "" && strings.HasSuffix(name, kv.ext) && !owned[name] {
+			if err := kv.root.Remove(name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (kv *keyValues) valueFilename(key string) string {
 	return camino.Sanitize(key) + kv.ext
 }
@@ -204,7 +260,21 @@ func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
 		return nil
 	}
 
-	return kv.root.Rename(newName, name)
+	if err = kv.root.Rename(newName, name); err != nil {
+		return err
+	}
+
+	// fsync the directory so the rename is durable
+	return kv.syncDir()
+}
+
+func (kv *keyValues) syncDir() error {
+	dirFile, err := os.Open(kv.dir)
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	return dirFile.Sync()
 }
 
 // createLogRecord appends a new Create log record
@@ -374,6 +444,45 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	return kv.root.Open(kv.valueFilename(key))
 }
 
+// Verify compares the current value file hash with the hash recorded in the
+// log for the key. It is not transactional: a concurrent Set on another
+// instance may change the file mid-check. Returns nil if they match,
+// ErrKeyNotFound if the key is not stored, and ErrValueMismatch if the file
+// is missing or its hash differs
+func (kv *keyValues) Verify(key string) error {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	if err := kv.validateKey(key); err != nil {
+		return err
+	}
+
+	var record *logRecord
+	for _, lr := range slices.Backward(kv.log) {
+		if lr.Id == key {
+			record = lr
+			break
+		}
+	}
+	if record == nil || record.Mt == Cut {
+		return ErrKeyNotFound
+	}
+
+	rc, err := kv.root.Open(kv.valueFilename(key))
+	if err != nil {
+		return ErrValueMismatch
+	}
+	defer rc.Close()
+
+	hash, err := sha256Bytes(rc)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(hash, record.Hash) {
+		return ErrValueMismatch
+	}
+	return nil
+}
+
 // Set writes the value to storage if the value has changed since the
 // last time it was written. This is validated with a SHA-256 hash that
 // is stored in log
@@ -437,14 +546,21 @@ func (kv *keyValues) Cut(key string) error {
 		return nil
 	}
 
+	// write the Cut record first, then remove the value file: a crash
+	// between the two leaves an orphan value file, which the startup
+	// reconcile pass removes. The old order left a live record with a
+	// missing file, which nothing could recover
+	if err := kv.cutLogRecord(key); err != nil {
+		return err
+	}
+
 	absValueFilename := kv.valueFilename(key)
 	if _, err := kv.root.Stat(absValueFilename); err == nil {
 		if err = kv.root.Remove(absValueFilename); err != nil {
 			return err
 		}
 	}
-
-	return kv.cutLogRecord(key)
+	return nil
 }
 
 func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType] {

@@ -13,6 +13,7 @@ type KeyValues interface {
 	Get(key string) (io.ReadCloser, error)
 	Set(key string, data io.Reader) error
 	Cut(key string) error
+	Verify(key string) error
 
 	Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType]
 	//CreatedAfter(ts int64) iter.Seq[string]

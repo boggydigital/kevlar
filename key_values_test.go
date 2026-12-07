@@ -39,6 +39,7 @@ func mockKeyValues(t *testing.T) *keyValues {
 	}
 	t.Cleanup(func() { lockFile.Close() })
 	return &keyValues{
+		dir:      dir,
 		ext:      GobExt,
 		root:     root,
 		lockFile: lockFile,
@@ -631,4 +632,75 @@ func TestKeyValues_TwoInstancesSameDir(t *testing.T) {
 	testo.EqualValues(t, kv4.Has("y"), true)
 	testo.EqualValues(t, kv4.Has("z"), true)
 	testo.EqualValues(t, kv4.Has("w"), true)
+}
+
+func TestKeyValues_StartupReconcile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+
+	// a crashed Set leaves an orphan value file (no log record); a crashed
+	// write leaves a ".new" temp file; user data files are left alone
+	kv, err := New(dir, GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+
+	// simulate a crashed Set: value file with no log record
+	err = os.WriteFile(filepath.Join(dir, "orphan.gob"), []byte("orphan"), 0644)
+	testo.Error(t, err, false)
+	// simulate a crashed write: temp file
+	err = os.WriteFile(filepath.Join(dir, "regular.gob.new"), []byte("partial"), 0644)
+	testo.Error(t, err, false)
+	// user data file (not a value file)
+	err = os.WriteFile(filepath.Join(dir, "user.txt"), []byte("data"), 0644)
+	testo.Error(t, err, false)
+
+	kv2, err := New(dir, GobExt)
+	testo.Nil(t, kv2, false)
+	testo.Error(t, err, false)
+
+	// orphan and temp files are gone; the regular key and user data survive
+	_, err = os.Stat(filepath.Join(dir, "orphan.gob"))
+	testo.Error(t, err, true)
+	_, err = os.Stat(filepath.Join(dir, "regular.gob.new"))
+	testo.Error(t, err, true)
+	_, err = os.Stat(filepath.Join(dir, "regular.gob"))
+	testo.Error(t, err, false)
+	_, err = os.Stat(filepath.Join(dir, "user.txt"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv2.Has("regular"), true)
+}
+
+func TestKeyValues_Verify(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+
+	err = kv.Set("k", strings.NewReader("v"))
+	testo.Error(t, err, false)
+
+	// happy path: file hash matches the log record
+	err = kv.Verify("k")
+	testo.Error(t, err, false)
+
+	// tamper with the file: hash no longer matches the log
+	err = os.WriteFile(filepath.Join(dir, "k.gob"), []byte("tampered"), 0644)
+	testo.Error(t, err, false)
+	err = kv.Verify("k")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrValueMismatch), true)
+
+	// missing key
+	err = kv.Verify("absent")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
+
+	// cut key
+	err = kv.Cut("k")
+	testo.Error(t, err, false)
+	err = kv.Verify("k")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
 }
