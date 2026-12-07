@@ -33,9 +33,15 @@ func mockKeyValues(t *testing.T) *keyValues {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { root.Close() })
+	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lockFile.Close() })
 	return &keyValues{
-		ext:  GobExt,
-		root: root,
+		ext:      GobExt,
+		root:     root,
+		lockFile: lockFile,
 		log: []*logRecord{
 			{
 				Ts: 1,
@@ -584,4 +590,45 @@ func TestKeyValues_ConcurrentSameKey(t *testing.T) {
 	err = kv.Set("key", strings.NewReader(string(data)))
 	testo.Error(t, err, false)
 	testo.EqualValues(t, len(ikv.log), n)
+}
+
+func TestKeyValues_TwoInstancesSameDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+
+	// two instances on the same dir must serialize their mutations instead
+	// of clobbering each other's in-memory logs
+	kv1, err := New(dir, GobExt)
+	testo.Nil(t, kv1, false)
+	testo.Error(t, err, false)
+	kv2, err := New(dir, GobExt)
+	testo.Nil(t, kv2, false)
+	testo.Error(t, err, false)
+
+	err = kv1.Set("x", strings.NewReader("from kv1"))
+	testo.Error(t, err, false)
+	err = kv2.Set("y", strings.NewReader("from kv2"))
+	testo.Error(t, err, false)
+
+	// a fresh reader sees both keys
+	kv3, err := New(dir, GobExt)
+	testo.Nil(t, kv3, false)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv3.Len(), 2)
+	testo.EqualValues(t, kv3.Has("x"), true)
+	testo.EqualValues(t, kv3.Has("y"), true)
+
+	// both instances can keep writing their own keys in any order
+	err = kv1.Set("z", strings.NewReader("from kv1 again"))
+	testo.Error(t, err, false)
+	err = kv2.Set("w", strings.NewReader("from kv2 again"))
+	testo.Error(t, err, false)
+
+	kv4, err := New(dir, GobExt)
+	testo.Nil(t, kv4, false)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv4.Len(), 4)
+	testo.EqualValues(t, kv4.Has("x"), true)
+	testo.EqualValues(t, kv4.Has("y"), true)
+	testo.EqualValues(t, kv4.Has("z"), true)
+	testo.EqualValues(t, kv4.Has("w"), true)
 }

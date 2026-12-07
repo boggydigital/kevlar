@@ -2,6 +2,7 @@ package kevlar
 
 const (
 	logRecordsFilename = "_log.gob"
+	lockFilename       = ".lock"
 )
 
 type logRecord struct {

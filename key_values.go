@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/boggydigital/camino"
@@ -22,13 +23,15 @@ var (
 	ErrKeyReserved  = errors.New("kevlar: reserved key")
 	ErrKeyEmpty     = errors.New("kevlar: empty key")
 	ErrKeyCollision = errors.New("kevlar: key collision")
+	ErrStoreLocked  = errors.New("kevlar: store locked by another instance")
 )
 
 type keyValues struct {
-	ext  string
-	root *os.Root
-	log  logRecords
-	mtx  *sync.Mutex
+	ext      string
+	root     *os.Root
+	lockFile *os.File
+	log      logRecords
+	mtx      *sync.Mutex
 }
 
 // New connects a new local key value storage at the specified directory
@@ -47,15 +50,25 @@ func New(dir, ext string) (KeyValues, error) {
 		return nil, err
 	}
 
+	// the lock file is opened once and held for the instance's lifetime;
+	// the flock is taken per mutation (see acquireStoreLock)
+	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+
 	kv := &keyValues{
-		ext:  ext,
-		root: root,
-		mtx:  new(sync.Mutex),
+		ext:      ext,
+		root:     root,
+		lockFile: lockFile,
+		mtx:      new(sync.Mutex),
 	}
 
 	if err = kv.loadLogRecords(); os.IsNotExist(err) {
 		// do nothing, connecting to an empty key value store
 	} else if err != nil {
+		lockFile.Close()
 		root.Close()
 		return nil, err
 	}
@@ -83,16 +96,17 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 	return h.Sum(nil), err
 }
 
+// loadLogRecords reads the log from disk. Caller must hold kv.mtx and the
+// store lock (see acquireStoreLock); New calls it before the instance is
+// shared, so no locking is needed there
 func (kv *keyValues) loadLogRecords() error {
 
 	if _, err := kv.root.Stat(logRecordsFilename); os.IsNotExist(err) {
+		kv.log = nil
 		return nil
 	} else if err != nil {
 		return err
 	}
-
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
 
 	logFile, err := kv.root.Open(logRecordsFilename)
 	if err != nil {
@@ -102,11 +116,31 @@ func (kv *keyValues) loadLogRecords() error {
 
 	if err = gob.NewDecoder(logFile).Decode(&kv.log); err == io.EOF {
 		// do nothing - empty log will be initialized later
+		kv.log = nil
 	} else if err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// acquireStoreLock takes the in-process mutex and the inter-instance flock
+// for the store directory. The lock is held only for the duration of a
+// mutation, so two instances on the same dir serialize their mutations
+// instead of clobbering each other's in-memory logs. Caller must not hold
+// kv.mtx before calling this
+func (kv *keyValues) acquireStoreLock() error {
+	kv.mtx.Lock()
+	if err := syscall.Flock(int(kv.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		kv.mtx.Unlock()
+		return ErrStoreLocked
+	}
+	return nil
+}
+
+func (kv *keyValues) releaseStoreLock() {
+	syscall.Flock(int(kv.lockFile.Fd()), syscall.LOCK_UN)
+	kv.mtx.Unlock()
 }
 
 func (kv *keyValues) valueFilename(key string) string {
@@ -344,8 +378,15 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 // last time it was written. This is validated with a SHA-256 hash that
 // is stored in log
 func (kv *keyValues) Set(key string, reader io.Reader) error {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+	if err := kv.acquireStoreLock(); err != nil {
+		return err
+	}
+	defer kv.releaseStoreLock()
+	// reload the log so concurrent instances on the same dir don't clobber
+	// each other's records
+	if err := kv.loadLogRecords(); err != nil {
+		return err
+	}
 	if err := kv.validateKey(key); err != nil {
 		return err
 	}
@@ -380,8 +421,15 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 // - Cut operation log value is added
 // - stored value is removed
 func (kv *keyValues) Cut(key string) error {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+	if err := kv.acquireStoreLock(); err != nil {
+		return err
+	}
+	defer kv.releaseStoreLock()
+	// reload the log so concurrent instances on the same dir don't clobber
+	// each other's records
+	if err := kv.loadLogRecords(); err != nil {
+		return err
+	}
 	if err := kv.validateKey(key); err != nil {
 		return err
 	}
