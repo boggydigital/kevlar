@@ -2,6 +2,7 @@ package kevlar
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -366,6 +367,42 @@ func TestKeyValues_SetEmptyValue(t *testing.T) {
 	testo.Error(t, err, false)
 	testo.EqualValues(t, len(data), 0)
 	testo.Error(t, rc.Close(), false)
+}
+
+func TestKeyValues_LargeValueRoundTrip(t *testing.T) {
+	// A large binary payload round-trips through the atomic write, the hash
+	// dedup and the read path. Note: Set buffers the whole payload in memory,
+	// so this test stays in the tens-of-megabytes range.
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+
+	payload := make([]byte, 10<<20) // 10 MB
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set, then dedup: the same content does not produce new log records
+	testo.Error(t, kv.Set("big", bytes.NewReader(payload)), false)
+	testo.EqualValues(t, len(kv.log), 1)
+	testo.Error(t, kv.Set("big", bytes.NewReader(payload)), false)
+	testo.EqualValues(t, len(kv.log), 1)
+
+	// Get returns the exact bytes
+	rc, err := kv.Get("big")
+	testo.Error(t, err, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.Error(t, rc.Close(), false)
+	testo.EqualValues(t, string(data), string(payload))
+
+	// Verify passes on the large payload
+	testo.Error(t, kv.Verify("big"), false)
+
+	// no temp files left behind
+	entries, err := os.ReadDir(kv.dir)
+	testo.Error(t, err, false)
+	for _, e := range entries {
+		testo.EqualValues(t, strings.HasSuffix(e.Name(), newExt), false)
+	}
 }
 
 func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
