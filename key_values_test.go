@@ -411,14 +411,13 @@ func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 
-	// "_log" is not a [0-9a-z] key, so it is refused before any write.
-	// The reserved-key guard is defensive and unreachable by construction.
-	err = kv.Set("_log", strings.NewReader("reserved"))
+	// "a b" is not a [A-Za-z0-9_-] key, so it is refused before any write.
+	err = kv.Set("a b", strings.NewReader("reserved"))
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	testo.EqualValues(t, kv.Len(), 0)
-	testo.EqualValues(t, kv.Has("_log"), false)
+	testo.EqualValues(t, kv.Has("a b"), false)
 
 	err = kv.Set("regular", strings.NewReader("regular"))
 	testo.Error(t, err, false)
@@ -447,14 +446,14 @@ func TestKeyValues_UnsafeKey_GetCut(t *testing.T) {
 	err = kv.Set("regular", strings.NewReader("regular"))
 	testo.Error(t, err, false)
 
-	// without the guard Get would return the log file itself as a value
-	rc, err := kv.Get("_log")
+	// without the guard Get would hand out a value file named "a b.gob"
+	rc, err := kv.Get("a b")
 	testo.Error(t, err, true)
 	testo.Nil(t, rc, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
-	// without the guard Cut would remove the log file
-	err = kv.Cut("_log")
+	// without the guard Cut would remove the value file named "a b.gob"
+	err = kv.Cut("a b")
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
@@ -502,10 +501,10 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 
 func TestKeyValues_UnsafeKey_Set(t *testing.T) {
 
-	// keys must be lowercase [0-9a-z]: anything else is refused before any write.
+	// keys must be [A-Za-z0-9_-]: anything else is refused before any write.
 	// The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they contain
 	// "$", which is not allowed.
-	unsafeKeys := []string{"a/b", "a\\b", "a:b", "a b", "a,b", "a_b", "a.b", "$mft", "a@b", "a!b", "_log"}
+	unsafeKeys := []string{"a/b", "a\\b", "a:b", "a b", "a,b", "a.b", "$mft", "a@b", "a!b"}
 
 	for _, key := range unsafeKeys {
 		t.Run(key, func(t *testing.T) {
@@ -520,6 +519,71 @@ func TestKeyValues_UnsafeKey_Set(t *testing.T) {
 			testo.EqualValues(t, kv.Len(), 0)
 			testo.EqualValues(t, kv.Has(key), false)
 		})
+	}
+}
+
+func TestKeyValues_ReservedKey(t *testing.T) {
+	// "_log" is a valid key by construction, but its filename would collide
+	// with the log, so it is refused with ErrKeyReserved
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("_log", strings.NewReader("sneaky"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	rc, err := kv.Get("_log")
+	testo.Error(t, err, true)
+	testo.Nil(t, rc, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	err = kv.Cut("_log")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+
+	testo.EqualValues(t, kv.Len(), 0)
+	testo.EqualValues(t, kv.Has("_log"), false)
+
+	// refused attempts leave the log intact: regular keys still work
+	err = kv.Set("regular", strings.NewReader("regular"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.Nil(t, kv2, false)
+	testo.EqualValues(t, kv2.Len(), 1)
+	testo.EqualValues(t, kv2.Has("regular"), true)
+}
+
+func TestKeyValues_YouTubeKey(t *testing.T) {
+	// hyphenated and YouTube-video-id-like keys round-trip: hyphens,
+	// underscores and uppercase are all allowed
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	keys := []string{"video-title", "playlist-download-policy", "dQw4w9WgXcQ", "yt-dlp-latest-downloaded-version"}
+	for _, key := range keys {
+		err = kv.Set(key, strings.NewReader("content-"+key))
+		testo.Error(t, err, false)
+		testo.EqualValues(t, kv.Has(key), true)
+
+		rc, err := kv.Get(key)
+		testo.Error(t, err, false)
+		data, err := io.ReadAll(rc)
+		testo.Error(t, err, false)
+		testo.EqualValues(t, string(data), "content-"+key)
+		testo.Error(t, rc.Close(), false)
+	}
+
+	// reopen and read back
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv2.Len(), len(keys))
+	for _, key := range keys {
+		testo.EqualValues(t, kv2.Has(key), true)
 	}
 }
 
@@ -868,17 +932,18 @@ func TestKeyValues_Repair(t *testing.T) {
 	testo.Error(t, err, false)
 }
 
-func TestKeyValues_KeyLowercase(t *testing.T) {
+func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 
-	// keys are case-insensitive: everything is lowercased
+	// keys are case-sensitive (YouTube video IDs are case-sensitive):
+	// "ABC" and "abc" are different keys
 	err = kv.Set("ABC", strings.NewReader("one"))
 	testo.Error(t, err, false)
 	testo.EqualValues(t, kv.Len(), 1)
-	testo.EqualValues(t, kv.Has("abc"), true)
 	testo.EqualValues(t, kv.Has("ABC"), true)
+	testo.EqualValues(t, kv.Has("abc"), false)
 
 	rc, err := kv.Get("ABC")
 	testo.Error(t, err, false)
@@ -887,9 +952,9 @@ func TestKeyValues_KeyLowercase(t *testing.T) {
 	testo.EqualValues(t, string(data), "one")
 	testo.Error(t, rc.Close(), false)
 
-	// the stored key is the lowercased form: reopen and read back
+	// the stored key is the exact form: reopen and read back
 	kv2, err := New(dir, GobExt)
 	testo.Error(t, err, false)
-	testo.EqualValues(t, kv2.Has("abc"), true)
 	testo.EqualValues(t, kv2.Has("ABC"), true)
+	testo.EqualValues(t, kv2.Has("abc"), false)
 }

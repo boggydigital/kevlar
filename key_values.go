@@ -56,8 +56,8 @@ type keyValues struct {
 // value files from a crashed Set) and temp files left behind by interrupted writes, so
 // backups and other data should live outside the store directory.
 //
-// Keys are case-insensitive (everything is lowercased) and must be lowercase [0-9a-z], at
-// most 128 chars - the store is designed for small keys (identities like int64 or UUID).
+// Keys must be [A-Za-z0-9_-], at most 128 chars - the store is designed for small keys
+// (identities like int64 or UUID). Keys are case-sensitive.
 // Keys are mapped 1:1 to value filenames (key + ext), so the filename is always the key.
 //
 // The store is designed for small stores: every mutation rewrites the log in full (O(n) read
@@ -466,16 +466,15 @@ func (kv *keyValues) valueFilename(key string) string {
 }
 
 // validateKey normalizes and validates a key.
-// Keys are case-insensitive (the store runs on case-insensitive filesystems).
-// Everything is lowercased.
-// Keys must be lowercase [0-9a-z], at most keyCharLimit chars - the store is designed for
+// Keys must be [A-Za-z0-9_-], at most keyCharLimit chars - the store is designed for
 // small keys (identities like int64 or UUID).
+// Keys are case-sensitive (YouTube video IDs are case-sensitive); on case-insensitive
+// filesystems, case-variant keys collide.
 // The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they
 // contain "$", which is not allowed.
-// The reserved-key guard is defensive: no [0-9a-z] key can produce the log filename (it
-// always contains "_"), but the invariant is kept explicit.
+// The reserved-key guard refuses the log filename: "_log" is a valid key by construction,
+// but its filename would collide with the log.
 func (kv *keyValues) validateKey(key string) (string, error) {
-	key = strings.ToLower(key)
 	if key == "" {
 		return "", ErrKeyEmpty
 	}
@@ -483,7 +482,7 @@ func (kv *keyValues) validateKey(key string) (string, error) {
 		return "", ErrKeyTooLong
 	}
 	for _, ch := range key {
-		if !('0' <= ch && ch <= '9' || 'a' <= ch && ch <= 'z') {
+		if !('0' <= ch && ch <= '9' || 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' || ch == '-' || ch == '_') {
 			return "", ErrKeyUnsafe
 		}
 	}
@@ -702,7 +701,11 @@ func (kv *keyValues) hasLocked(key string) bool {
 func (kv *keyValues) Has(key string) bool {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
-	return kv.hasLocked(strings.ToLower(key))
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return false
+	}
+	return kv.hasLocked(key)
 }
 
 // Get opens the value file for the key and returns a ReadCloser for it. The
@@ -917,7 +920,10 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, Muta
 func (kv *keyValues) LogModTime(key string) int64 {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
-	key = strings.ToLower(key)
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return UnknownModTime
+	}
 	for _, lr := range slices.Backward(kv.log) {
 		if lr.Id == key {
 			return lr.Ts
@@ -934,7 +940,10 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 	if kv.closed {
 		return UnknownModTime, ErrClosed
 	}
-	key = strings.ToLower(key)
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return UnknownModTime, nil
+	}
 	if stat, err := kv.root.Stat(kv.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil
 	} else if os.IsNotExist(err) {
