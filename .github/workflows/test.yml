@@ -17,5 +17,7 @@ jobs:
         go-version-file: go.mod
     - name: Get dependencies
       run: go get -t ./...
+    - name: Vet
+      run: go vet ./...
     - name: Test
-      run: go test -race . -v
+      run: go test -race -cover . -v
