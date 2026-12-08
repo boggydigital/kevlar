@@ -368,17 +368,17 @@ func TestKeyValues_SetEmptyValue(t *testing.T) {
 	testo.Error(t, rc.Close(), false)
 }
 
-func TestKeyValues_ReservedKey_Set(t *testing.T) {
+func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), testDir)
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
 
-	// "_log" with GobExt produces the value filename "_log.gob" - the
-	// mutation log file itself
+	// "_log" is not a [0-9a-z] key, so it is refused before any write.
+	// The reserved-key guard is defensive and unreachable by construction.
 	err = kv.Set("_log", strings.NewReader("reserved"))
 	testo.Error(t, err, true)
-	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	testo.EqualValues(t, kv.Len(), 0)
 	testo.EqualValues(t, kv.Has("_log"), false)
@@ -402,7 +402,7 @@ func TestKeyValues_ReservedKey_Set(t *testing.T) {
 	testo.Error(t, rc.Close(), false)
 }
 
-func TestKeyValues_ReservedKey_GetCut(t *testing.T) {
+func TestKeyValues_UnsafeKey_GetCut(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	kv, err := New(dir, GobExt)
 	testo.Error(t, err, false)
@@ -414,12 +414,12 @@ func TestKeyValues_ReservedKey_GetCut(t *testing.T) {
 	rc, err := kv.Get("_log")
 	testo.Error(t, err, true)
 	testo.Nil(t, rc, true)
-	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	// without the guard Cut would remove the log file
 	err = kv.Cut("_log")
 	testo.Error(t, err, true)
-	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	// log file was not touched: reopen and find the regular key
 	kv2, err := New(dir, GobExt)
@@ -427,29 +427,6 @@ func TestKeyValues_ReservedKey_GetCut(t *testing.T) {
 	testo.Nil(t, kv2, false)
 	testo.EqualValues(t, kv2.Len(), 1)
 	testo.EqualValues(t, kv2.Has("regular"), true)
-}
-
-func TestKeyValues_ReservedKey_FilenameBased(t *testing.T) {
-
-	kv, err := New(filepath.Join(t.TempDir(), testDir), "")
-	testo.Error(t, err, false)
-
-	// Sanitize replaces dots: with an empty ext the key "_log.gob" produces
-	// the value filename "_log_gob" (no collision), while "_log" with GobExt
-	// produces "_log.gob" (collision)
-	err = kv.Set("_log.gob", strings.NewReader("fine"))
-	testo.Error(t, err, false)
-
-	err = kv.Set("_log", strings.NewReader("also fine"))
-	testo.Error(t, err, false)
-	testo.EqualValues(t, kv.Len(), 2)
-
-	kv2, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	testo.Error(t, err, false)
-
-	err = kv2.Set("_log", strings.NewReader("sneaky"))
-	testo.Error(t, err, true)
-	testo.EqualValues(t, errors.Is(err, ErrKeyReserved), true)
 }
 
 func TestKeyValues_EmptyKey(t *testing.T) {
@@ -486,70 +463,27 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 	testo.EqualValues(t, kv2.Has("regular"), true)
 }
 
-func TestKeyValues_KeyCollision_Set(t *testing.T) {
+func TestKeyValues_UnsafeKey_Set(t *testing.T) {
 
-	// Sanitize maps "a/b", "a\b", "a:b", "a b", "a,b" and the literal "a_b"
-	// all onto the same value filename "a_b.gob" - the first key stored owns
-	// the filename and all others must be refused
-	collidingKeys := []string{"a\\b", "a:b", "a b", "a,b", "a_b"}
+	// keys must be lowercase [0-9a-z]: anything else is refused before any write.
+	// The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they contain
+	// "$", which is not allowed.
+	unsafeKeys := []string{"a/b", "a\\b", "a:b", "a b", "a,b", "a_b", "a.b", "$mft", "a@b", "a!b", "_log"}
 
-	for _, first := range []string{"a/b", "a_b"} {
-		t.Run("first "+first, func(t *testing.T) {
+	for _, key := range unsafeKeys {
+		t.Run(key, func(t *testing.T) {
 			kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 			testo.Error(t, err, false)
 
-			err = kv.Set(first, strings.NewReader("one"))
-			testo.Error(t, err, false)
+			err = kv.Set(key, strings.NewReader("one"))
+			testo.Error(t, err, true)
+			testo.EqualValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
-			for _, ck := range collidingKeys {
-				if ck == first {
-					continue
-				}
-				err = kv.Set(ck, strings.NewReader("two"))
-				testo.Error(t, err, true)
-				testo.EqualValues(t, errors.Is(err, ErrKeyCollision), true)
-			}
-
-			// first key content is intact and it is the only stored key
-			rc, err := kv.Get(first)
-			testo.Error(t, err, false)
-			data, err := io.ReadAll(rc)
-			testo.Error(t, err, false)
-			testo.EqualValues(t, string(data), "one")
-			testo.Error(t, rc.Close(), false)
-			testo.EqualValues(t, kv.Len(), 1)
+			// refused Set leaves the log untouched
+			testo.EqualValues(t, kv.Len(), 0)
+			testo.EqualValues(t, kv.Has(key), false)
 		})
 	}
-}
-
-func TestKeyValues_KeyCollision_CutFreesName(t *testing.T) {
-
-	// cutting the owning key removes its value file and frees the value
-	// filename for reuse by a colliding key
-	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	testo.Error(t, err, false)
-
-	err = kv.Set("a/b", strings.NewReader("one"))
-	testo.Error(t, err, false)
-
-	err = kv.Set("a_b", strings.NewReader("two"))
-	testo.Error(t, err, true)
-	testo.EqualValues(t, errors.Is(err, ErrKeyCollision), true)
-
-	err = kv.Cut("a/b")
-	testo.Error(t, err, false)
-
-	err = kv.Set("a_b", strings.NewReader("two"))
-	testo.Error(t, err, false)
-	testo.EqualValues(t, kv.Len(), 1)
-	testo.EqualValues(t, kv.Has("a/b"), false)
-
-	rc, err := kv.Get("a_b")
-	testo.Error(t, err, false)
-	data, err := io.ReadAll(rc)
-	testo.Error(t, err, false)
-	testo.EqualValues(t, string(data), "two")
-	testo.Error(t, rc.Close(), false)
 }
 
 func TestKeyValues_ConcurrentSameKey(t *testing.T) {
@@ -792,4 +726,48 @@ func TestKeyValues_Close(t *testing.T) {
 	// in-memory reads still work
 	testo.EqualValues(t, kv.Len(), 1)
 	testo.EqualValues(t, kv.Has("k"), true)
+}
+
+func TestKeyValues_KeyTooLong(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	// 128 chars is the limit: exactly 128 is accepted, 129 is refused
+	longKey := strings.Repeat("a", 128)
+	err = kv.Set(longKey, strings.NewReader("ok"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+
+	tooLong := strings.Repeat("a", 129)
+	err = kv.Set(tooLong, strings.NewReader("too long"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrKeyTooLong), true)
+	testo.EqualValues(t, kv.Len(), 1)
+}
+
+func TestKeyValues_KeyLowercase(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	// keys are case-insensitive: everything is lowercased
+	err = kv.Set("ABC", strings.NewReader("one"))
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv.Len(), 1)
+	testo.EqualValues(t, kv.Has("abc"), true)
+	testo.EqualValues(t, kv.Has("ABC"), true)
+
+	rc, err := kv.Get("ABC")
+	testo.Error(t, err, false)
+	data, err := io.ReadAll(rc)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, string(data), "one")
+	testo.Error(t, rc.Close(), false)
+
+	// the stored key is the lowercased form: reopen and read back
+	kv2, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv2.Has("abc"), true)
+	testo.EqualValues(t, kv2.Has("ABC"), true)
 }

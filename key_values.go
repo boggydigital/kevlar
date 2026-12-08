@@ -14,8 +14,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/boggydigital/camino"
 )
 
 const UnknownModTime = -1
@@ -23,13 +21,21 @@ const UnknownModTime = -1
 var (
 	ErrKeyReserved   = errors.New("kevlar: reserved key")
 	ErrKeyEmpty      = errors.New("kevlar: empty key")
-	ErrKeyCollision  = errors.New("kevlar: key collision")
+	ErrKeyTooLong    = errors.New("kevlar: key too long")
+	ErrKeyUnsafe     = errors.New("kevlar: unsafe key")
 	ErrStoreLocked   = errors.New("kevlar: store locked by another instance")
 	ErrKeyNotFound   = errors.New("kevlar: key not found")
 	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
 	ErrNilReader     = errors.New("kevlar: nil reader")
 	ErrClosed        = errors.New("kevlar: store is closed")
 )
+
+// keyCharLimit bounds the key length.
+// The store is designed for small keys (identities like int64 or UUID).
+// A long key only wastes the O(n) log rewrite.
+// 128 is generous for identities while staying well under the filesystem
+// name limit (255 bytes).
+const keyCharLimit = 128
 
 type keyValues struct {
 	dir      string
@@ -43,15 +49,18 @@ type keyValues struct {
 	logMtime time.Time
 }
 
-// New connects a new local key value storage at the specified directory
-// and will use specified extension for the value files. The store owns the
-// directory: at startup it removes files with no alive log record (orphan
-// value files from a crashed Set) and temp files left behind by interrupted
-// writes, so backups and other data should live outside the store directory
+// New connects a new local key value storage at the specified directory and will use the
+// specified extension for the value files.
+// The store owns the directory: at startup it removes files with no alive log record (orphan
+// value files from a crashed Set) and temp files left behind by interrupted writes, so
+// backups and other data should live outside the store directory.
 //
-// The store is designed for small stores: every mutation rewrites the log
-// in full (O(n) read + write, n = total records), so very large logs are
-// not supported
+// Keys are case-insensitive (everything is lowercased) and must be lowercase [0-9a-z], at
+// most 128 chars - the store is designed for small keys (identities like int64 or UUID).
+// Keys are mapped 1:1 to value filenames (key + ext), so the filename is always the key.
+//
+// The store is designed for small stores: every mutation rewrites the log in full (O(n) read
+// + write, n = total records), so very large logs are not supported.
 func New(dir, ext string) (KeyValues, error) {
 
 	// make sure dir we're connecting to exists
@@ -235,37 +244,35 @@ func (kv *keyValues) reconcile() error {
 }
 
 func (kv *keyValues) valueFilename(key string) string {
-	return camino.Sanitize(key) + kv.ext
+	return key + kv.ext
 }
 
-func (kv *keyValues) validateKey(key string) error {
-
-	switch key {
-	case "":
-		return ErrKeyEmpty
-	default:
-		if kv.valueFilename(key) == logRecordsFilename {
-			return ErrKeyReserved
-		}
-		if kv.isValueNameTaken(key) {
-			return ErrKeyCollision
+// validateKey normalizes and validates a key.
+// Keys are case-insensitive (the store runs on case-insensitive filesystems), so everything
+// is lowercased.
+// Keys must be lowercase [0-9a-z], at most keyCharLimit chars - the store is designed for
+// small keys (identities like int64 or UUID).
+// The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they
+// contain "$", which is not allowed.
+// The reserved-key guard is defensive: no [0-9a-z] key can produce the log filename (it
+// always contains "_"), but the invariant is kept explicit.
+func (kv *keyValues) validateKey(key string) (string, error) {
+	key = strings.ToLower(key)
+	if key == "" {
+		return "", ErrKeyEmpty
+	}
+	if len(key) > keyCharLimit {
+		return "", ErrKeyTooLong
+	}
+	for _, ch := range key {
+		if !('0' <= ch && ch <= '9' || 'a' <= ch && ch <= 'z') {
+			return "", ErrKeyUnsafe
 		}
 	}
-
-	return nil
-}
-
-// isValueNameTaken reports whether the value filename for this key is
-// already owned by a different key that is currently stored. Sanitize maps
-// many distinct keys onto the same filename and Cut frees the filename
-func (kv *keyValues) isValueNameTaken(key string) bool {
-	name := kv.valueFilename(key)
-	for existing := range kv.keysLocked() {
-		if existing != key && kv.valueFilename(existing) == name {
-			return true
-		}
+	if kv.valueFilename(key) == logRecordsFilename {
+		return "", ErrKeyReserved
 	}
-	return false
+	return key, nil
 }
 
 func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
@@ -475,17 +482,18 @@ func (kv *keyValues) hasLocked(key string) bool {
 func (kv *keyValues) Has(key string) bool {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
-	return kv.hasLocked(key)
+	return kv.hasLocked(strings.ToLower(key))
 }
 
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return nil, err
+	}
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
 	if kv.closed {
 		return nil, ErrClosed
-	}
-	if err := kv.validateKey(key); err != nil {
-		return nil, err
 	}
 	rc, err := kv.root.Open(kv.valueFilename(key))
 	if err != nil {
@@ -497,19 +505,20 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	return rc, nil
 }
 
-// Verify compares the current value file hash with the hash recorded in the
-// log for the key. It is not transactional: a concurrent Set on another
-// instance may change the file mid-check. Returns nil if they match,
-// ErrKeyNotFound if the key is not stored, and ErrValueMismatch if the file
-// is missing or its hash differs
+// Verify compares the current value file hash with the hash recorded in the log for the key.
+// It is not transactional: a concurrent Set on another instance may change the file
+// mid-check.
+// Returns nil if they match, ErrKeyNotFound if the key is not stored, and ErrValueMismatch if
+// the file is missing or its hash differs.
 func (kv *keyValues) Verify(key string) error {
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return err
+	}
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
 	if kv.closed {
 		return ErrClosed
-	}
-	if err := kv.validateKey(key); err != nil {
-		return err
 	}
 
 	var record *logRecord
@@ -543,6 +552,10 @@ func (kv *keyValues) Verify(key string) error {
 // last time it was written. This is validated with a SHA-256 hash that
 // is stored in log
 func (kv *keyValues) Set(key string, reader io.Reader) error {
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return err
+	}
 	if err := kv.acquireStoreLock(); err != nil {
 		return err
 	}
@@ -550,9 +563,6 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	// reload the log so concurrent instances on the same dir don't clobber
 	// each other's records
 	if err := kv.loadLogRecords(); err != nil {
-		return err
-	}
-	if err := kv.validateKey(key); err != nil {
 		return err
 	}
 	if reader == nil {
@@ -589,6 +599,10 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 // - Cut operation log value is added
 // - stored value is removed
 func (kv *keyValues) Cut(key string) error {
+	key, err := kv.validateKey(key)
+	if err != nil {
+		return err
+	}
 	if err := kv.acquireStoreLock(); err != nil {
 		return err
 	}
@@ -596,9 +610,6 @@ func (kv *keyValues) Cut(key string) error {
 	// reload the log so concurrent instances on the same dir don't clobber
 	// each other's records
 	if err := kv.loadLogRecords(); err != nil {
-		return err
-	}
-	if err := kv.validateKey(key); err != nil {
 		return err
 	}
 	if !kv.hasLocked(key) {
@@ -637,6 +648,7 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, Muta
 func (kv *keyValues) LogModTime(key string) int64 {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	key = strings.ToLower(key)
 	for _, lr := range slices.Backward(kv.log) {
 		if lr.Id == key {
 			return lr.Ts
@@ -651,6 +663,7 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 	if kv.closed {
 		return UnknownModTime, ErrClosed
 	}
+	key = strings.ToLower(key)
 	if stat, err := kv.root.Stat(kv.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil
 	} else if os.IsNotExist(err) {
