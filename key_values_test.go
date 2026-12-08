@@ -751,3 +751,45 @@ func TestKeyValues_GetNotFound(t *testing.T) {
 	testo.Error(t, err, true)
 	testo.EqualValues(t, errors.Is(err, ErrKeyNotFound), true)
 }
+
+func TestKeyValues_Close(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Nil(t, kv, false)
+	testo.Error(t, err, false)
+
+	err = kv.Set("k", strings.NewReader("v"))
+	testo.Error(t, err, false)
+
+	// Close releases the store's fds and is idempotent
+	err = kv.Close()
+	testo.Error(t, err, false)
+	err = kv.Close()
+	testo.Error(t, err, false)
+
+	// file-backed operations after Close return ErrClosed
+	rc, err := kv.Get("k")
+	testo.Nil(t, rc, true)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrClosed), true)
+
+	err = kv.Set("x", strings.NewReader("x"))
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrClosed), true)
+
+	err = kv.Cut("k")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrClosed), true)
+
+	err = kv.Verify("k")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrClosed), true)
+
+	_, err = kv.FileModTime("k")
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrClosed), true)
+
+	// in-memory reads still work
+	testo.EqualValues(t, kv.Len(), 1)
+	testo.EqualValues(t, kv.Has("k"), true)
+}

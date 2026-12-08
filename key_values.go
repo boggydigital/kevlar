@@ -28,6 +28,7 @@ var (
 	ErrKeyNotFound   = errors.New("kevlar: key not found")
 	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
 	ErrNilReader     = errors.New("kevlar: nil reader")
+	ErrClosed        = errors.New("kevlar: store is closed")
 )
 
 type keyValues struct {
@@ -37,6 +38,7 @@ type keyValues struct {
 	lockFile *os.File
 	log      logRecords
 	mtx      *sync.Mutex
+	closed   bool
 }
 
 // New connects a new local key value storage at the specified directory
@@ -155,6 +157,10 @@ func (kv *keyValues) loadLogRecords() error {
 // kv.mtx before calling this
 func (kv *keyValues) acquireStoreLock() error {
 	kv.mtx.Lock()
+	if kv.closed {
+		kv.mtx.Unlock()
+		return ErrClosed
+	}
 	if err := syscall.Flock(int(kv.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		kv.mtx.Unlock()
 		return ErrStoreLocked
@@ -448,6 +454,9 @@ func (kv *keyValues) Has(key string) bool {
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	if kv.closed {
+		return nil, ErrClosed
+	}
 	if err := kv.validateKey(key); err != nil {
 		return nil, err
 	}
@@ -469,6 +478,9 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 func (kv *keyValues) Verify(key string) error {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	if kv.closed {
+		return ErrClosed
+	}
 	if err := kv.validateKey(key); err != nil {
 		return err
 	}
@@ -607,6 +619,11 @@ func (kv *keyValues) LogModTime(key string) int64 {
 }
 
 func (kv *keyValues) FileModTime(key string) (int64, error) {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	if kv.closed {
+		return UnknownModTime, ErrClosed
+	}
 	if stat, err := kv.root.Stat(kv.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil
 	} else if os.IsNotExist(err) {
@@ -614,4 +631,22 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 	} else {
 		return UnknownModTime, err
 	}
+}
+
+// Close releases the store's resources (the lock file and the root). It is
+// idempotent. File-backed operations after Close return ErrClosed; in-memory
+// reads (Len, Keys, Has, Since, LogModTime) still work
+func (kv *keyValues) Close() error {
+	kv.mtx.Lock()
+	defer kv.mtx.Unlock()
+	if kv.closed {
+		return nil
+	}
+	kv.closed = true
+	// best-effort: close both even on error
+	err := kv.lockFile.Close()
+	if rerr := kv.root.Close(); err == nil {
+		err = errors.Join(rerr, err)
+	}
+	return err
 }
