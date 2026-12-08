@@ -39,6 +39,8 @@ type keyValues struct {
 	log      logRecords
 	mtx      *sync.Mutex
 	closed   bool
+	logSize  int64
+	logMtime time.Time
 }
 
 // New connects a new local key value storage at the specified directory
@@ -46,6 +48,10 @@ type keyValues struct {
 // directory: at startup it removes files with no alive log record (orphan
 // value files from a crashed Set) and temp files left behind by interrupted
 // writes, so backups and other data should live outside the store directory
+//
+// The store is designed for small stores: every mutation rewrites the log
+// in full (O(n) read + write, n = total records), so very large logs are
+// not supported
 func New(dir, ext string) (KeyValues, error) {
 
 	// make sure dir we're connecting to exists
@@ -125,13 +131,23 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 // loadLogRecords reads the log from disk. Caller must hold kv.mtx and the
 // store lock (see acquireStoreLock); New calls it before the instance is
 // shared, so no locking is needed there
+//
+// The read is skipped when the log is unchanged since the last load (the
+// flock is held, so the file cannot change under us): kv.log stays
+// authoritative and the mutation avoids a full read+decode
 func (kv *keyValues) loadLogRecords() error {
 
-	if _, err := kv.root.Stat(logRecordsFilename); os.IsNotExist(err) {
+	stat, err := kv.root.Stat(logRecordsFilename)
+	if os.IsNotExist(err) {
 		kv.log = nil
+		kv.logSize, kv.logMtime = 0, time.Time{}
 		return nil
 	} else if err != nil {
 		return err
+	}
+
+	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) {
+		return nil
 	}
 
 	logFile, err := kv.root.Open(logRecordsFilename)
@@ -146,6 +162,9 @@ func (kv *keyValues) loadLogRecords() error {
 	} else if err != nil {
 		return err
 	}
+
+	kv.logSize = stat.Size()
+	kv.logMtime = stat.ModTime()
 
 	return nil
 }
@@ -396,7 +415,15 @@ func (kv *keyValues) writeLogRecords(records logRecords) error {
 	if err := gob.NewEncoder(buf).Encode(records); err != nil {
 		return err
 	}
-	return kv.writeAtomically(logRecordsFilename, buf)
+	if err := kv.writeAtomically(logRecordsFilename, buf); err != nil {
+		return err
+	}
+	// refresh the identity so the next loadLogRecords skips the read
+	if stat, err := kv.root.Stat(logRecordsFilename); err == nil {
+		kv.logSize = stat.Size()
+		kv.logMtime = stat.ModTime()
+	}
+	return nil
 }
 
 func (kv *keyValues) currentHash(key string) []byte {
@@ -610,8 +637,8 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, Muta
 func (kv *keyValues) LogModTime(key string) int64 {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
-	for ii := len(kv.log) - 1; ii >= 0; ii-- {
-		if lr := kv.log[ii]; lr.Id == key {
+	for _, lr := range slices.Backward(kv.log) {
+		if lr.Id == key {
 			return lr.Ts
 		}
 	}
