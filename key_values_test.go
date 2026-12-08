@@ -746,6 +746,39 @@ func TestKeyValues_KeyTooLong(t *testing.T) {
 	testo.EqualValues(t, kv.Len(), 1)
 }
 
+func TestKeyValues_EmptyLogRepair(t *testing.T) {
+	// a zero-length log is never a valid state (a successful write always
+	// produces a non-empty stream) - it is treated as corrupt and rebuilt
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("a", strings.NewReader("aaa"))
+	testo.Error(t, err, false)
+	err = kv.Close()
+	testo.Error(t, err, false)
+
+	// wipe the log to zero bytes (torn write)
+	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), []byte{}, 0644)
+	testo.Error(t, err, false)
+
+	// New fails loudly with ErrLogCorrupt
+	kv2, err := New(dir, GobExt)
+	testo.Nil(t, kv2, true)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrLogCorrupt), true)
+
+	// Repair rebuilds the log from the value files
+	kv3, err := Repair(dir, GobExt)
+	testo.Nil(t, kv3, false)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv3.Len(), 1)
+	err = kv3.Verify("a")
+	testo.Error(t, err, false)
+	err = kv3.Close()
+	testo.Error(t, err, false)
+}
+
 func TestKeyValues_Repair(t *testing.T) {
 	// a corrupt log is detected as ErrLogCorrupt by New; Repair quarantines
 	// it and rebuilds the log from the value files

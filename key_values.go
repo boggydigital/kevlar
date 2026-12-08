@@ -277,16 +277,22 @@ func (kv *keyValues) loadLogRecords() error {
 		return nil
 	}
 
+	// a zero-length log is never a valid state (a successful write always
+	// produces a non-empty stream), so it is treated as corrupt
+	if stat.Size() == 0 {
+		slog.Debug("kevlar: empty log file", "dir", kv.dir)
+		return ErrLogCorrupt
+	}
+
 	logFile, err := kv.root.Open(logRecordsFilename)
 	if err != nil {
 		return err
 	}
 	defer logFile.Close()
 
-	if err = gob.NewDecoder(logFile).Decode(&kv.log); err == io.EOF {
-		// do nothing - empty log will be initialized later
-		kv.log = nil
-	} else if err != nil {
+	// any decode error is corruption: a valid stream always carries type
+	// definitions, so even an empty message (byteCount 0) is invalid
+	if err = gob.NewDecoder(logFile).Decode(&kv.log); err != nil {
 		return ErrLogCorrupt
 	}
 
@@ -402,6 +408,8 @@ func (kv *keyValues) quarantineLog() error {
 // rebuildLog rebuilds the log from the value files. Any ext-suffixed file in the
 // directory is treated as a live value: key = filename sans extension, hash =
 // computed from content, ts = file mtime (the original timestamps are unrecoverable).
+// This includes orphans: a crashed Set whose value was written but whose record
+// never made it to the log. Resurrecting them is better than deleting them.
 // A file whose stem is not a valid key aborts the repair. Temp files and the
 // quarantine file are skipped; the reconcile pass cleans up temp files afterwards
 func (kv *keyValues) rebuildLog() (logRecords, error) {
@@ -445,6 +453,10 @@ func (kv *keyValues) rebuildLog() (logRecords, error) {
 			Hash: hash,
 		})
 	}
+	slog.Debug("kevlar: rebuild",
+		"dir", kv.dir,
+		"records", len(records),
+	)
 	return records, nil
 }
 
