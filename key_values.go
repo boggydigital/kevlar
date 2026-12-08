@@ -35,8 +35,7 @@ var (
 // keyCharLimit bounds the key length.
 // The store is designed for small keys (identities like int64 or UUID).
 // A long key only wastes the O(n) log rewrite.
-// 128 is generous for identities while staying well under the filesystem
-// name limit (255 bytes).
+// 128 is generous for identities while staying well under the filesystem name limit (255 bytes).
 const keyCharLimit = 128
 
 type keyValues struct {
@@ -127,14 +126,14 @@ func New(dir, ext string) (KeyValues, error) {
 }
 
 // Repair rebuilds the log from the value files when the log is corrupt.
-// New fails with ErrLogCorrupt in that case; Repair is the explicit recovery
-// path. The corrupt log is copied to the quarantine filename for forensics
-// (never silently destroyed), then the log is rebuilt from the surviving value
-// files and rewritten atomically. Any ext-suffixed file in the directory is
-// treated as a live value: key = filename sans extension, hash = computed from
-// content, ts = file mtime (the original timestamps are unrecoverable). A file
-// whose stem is not a valid key aborts the repair. The store is reopened and
-// returned healthy; a healthy log is a no-op.
+// New fails with ErrLogCorrupt in that case; Repair is the explicit recovery path.
+// The corrupt log is copied to the quarantine filename for forensics (never silently destroyed),
+// then the log is rebuilt from the surviving value files and rewritten atomically.
+// Any ext-suffixed file in the directory is treated as a live value: key = filename sans
+// extension, hash = computed from content, ts = file mtime (the original timestamps are
+// unrecoverable).
+// A file whose stem is not a valid key aborts the repair.
+// The store is reopened and returned healthy; a healthy log is a no-op.
 func Repair(dir, ext string) (KeyValues, error) {
 
 	// make sure dir we're connecting to exists
@@ -255,9 +254,9 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 	return h.Sum(nil), err
 }
 
-// loadLogRecords reads the log from disk. Caller must hold kv.mtx and the
-// store lock (see acquireStoreLock); New calls it before the instance is
-// shared, so no locking is needed there
+// loadLogRecords reads the log from disk.
+// Caller must hold kv.mtx and the store lock (see acquireStoreLock); New calls it before the
+// instance is shared, so no locking is needed there
 //
 // The read is skipped when the log is unchanged since the last load (the
 // flock is held, so the file cannot change under us): kv.log stays
@@ -310,8 +309,8 @@ func (kv *keyValues) loadLogRecords() error {
 // acquireStoreLock takes the in-process mutex and the inter-instance flock
 // for the store directory. The lock is held only for the duration of a
 // mutation, so two instances on the same dir serialize their mutations
-// instead of clobbering each other's in-memory logs. Caller must not hold
-// kv.mtx before calling this
+// instead of clobbering each other's in-memory logs.
+// Caller must not hold kv.mtx before calling this
 func (kv *keyValues) acquireStoreLock() error {
 	kv.mtx.Lock()
 	if kv.closed {
@@ -409,9 +408,11 @@ func (kv *keyValues) quarantineLog() error {
 // directory is treated as a live value: key = filename sans extension, hash =
 // computed from content, ts = file mtime (the original timestamps are unrecoverable).
 // This includes orphans: a crashed Set whose value was written but whose record
-// never made it to the log. Resurrecting them is better than deleting them.
-// A file whose stem is not a valid key aborts the repair. Temp files and the
-// quarantine file are skipped; the reconcile pass cleans up temp files afterwards
+// never made it to the log.
+// Resurrecting them is better than deleting them.
+// A file whose stem is not a valid key aborts the repair.
+// Temp files and the quarantine file are skipped; the reconcile pass cleans up temp files
+// afterwards
 func (kv *keyValues) rebuildLog() (logRecords, error) {
 	entries, err := os.ReadDir(kv.dir)
 	if err != nil {
@@ -465,8 +466,8 @@ func (kv *keyValues) valueFilename(key string) string {
 }
 
 // validateKey normalizes and validates a key.
-// Keys are case-insensitive (the store runs on case-insensitive filesystems), so everything
-// is lowercased.
+// Keys are case-insensitive (the store runs on case-insensitive filesystems).
+// Everything is lowercased.
 // Keys must be lowercase [0-9a-z], at most keyCharLimit chars - the store is designed for
 // small keys (identities like int64 or UUID).
 // The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they
@@ -612,8 +613,8 @@ func (kv *keyValues) cutLogRecord(key string) error {
 	return nil
 }
 
-// writeLogRecord appends a record to the log and writes it. Used by tests
-// that need to force a log write without changing records; all other
+// writeLogRecord appends a record to the log and writes it.
+// Used by tests that need to force a log write without changing records; all other
 // callers hold the mutex and use writeLogRecords
 func (kv *keyValues) writeLogRecord(rec *logRecord) error {
 	kv.mtx.Lock()
@@ -681,6 +682,8 @@ func (kv *keyValues) Len() int {
 	return len(kv.keysLocked())
 }
 
+// Keys returns an iterator over the stored keys.
+// The iterator is a snapshot taken under the mutex at call time, not a live view of the store.
 func (kv *keyValues) Keys() iter.Seq[string] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
@@ -702,6 +705,9 @@ func (kv *keyValues) Has(key string) bool {
 	return kv.hasLocked(strings.ToLower(key))
 }
 
+// Get opens the value file for the key and returns a ReadCloser for it. The
+// caller holds a snapshot of the file at call time: a concurrent Set replaces
+// the file, but this reader reads the old inode.
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	key, err := kv.validateKey(key)
 	if err != nil {
@@ -729,8 +735,7 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 }
 
 // Verify compares the current value file hash with the hash recorded in the log for the key.
-// It is not transactional: a concurrent Set on another instance may change the file
-// mid-check.
+// It is not transactional: a concurrent Set on another instance may change the file mid-check.
 // Returns nil if they match, ErrKeyNotFound if the key is not stored, and ErrValueMismatch if
 // the file is missing or its hash differs.
 func (kv *keyValues) Verify(key string) error {
@@ -779,9 +784,9 @@ func (kv *keyValues) Verify(key string) error {
 	return nil
 }
 
-// Set writes the value to storage if the value has changed since the
-// last time it was written. This is validated with a SHA-256 hash that
-// is stored in log
+// Set writes the value to storage if the value has changed since the last time it was written.
+// This is validated with a SHA-256 hash that is stored in the log.
+// The whole payload is buffered in memory before writing, so very large values are not supported.
 func (kv *keyValues) Set(key string, reader io.Reader) error {
 	key, err := kv.validateKey(key)
 	if err != nil {
@@ -792,8 +797,7 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		return err
 	}
 	defer kv.releaseStoreLock()
-	// reload the log so concurrent instances on the same dir don't clobber
-	// each other's records
+	// reload the log so concurrent instances on the same dir don't clobber each other's records
 	if err := kv.loadLogRecords(); err != nil {
 		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
@@ -860,8 +864,7 @@ func (kv *keyValues) Cut(key string) error {
 		return err
 	}
 	defer kv.releaseStoreLock()
-	// reload the log so concurrent instances on the same dir don't clobber
-	// each other's records
+	// reload the log so concurrent instances on the same dir don't clobber each other's records
 	if err := kv.loadLogRecords(); err != nil {
 		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
@@ -872,8 +875,8 @@ func (kv *keyValues) Cut(key string) error {
 
 	// write the Cut record first, then remove the value file: a crash
 	// between the two leaves an orphan value file, which the startup
-	// reconcile pass removes. The old order left a live record with a
-	// missing file, which nothing could recover
+	// reconcile pass removes.
+	// The old order left a live record with a missing file, which nothing could recover
 	if err := kv.cutLogRecord(key); err != nil {
 		slog.Error("kevlar: cut log failed", "dir", kv.dir, "key", key, "err", err)
 		return err
@@ -894,6 +897,9 @@ func (kv *keyValues) Cut(key string) error {
 	return nil
 }
 
+// Since returns the effective mutation type per key for records at or after ts, filtered by
+// the given mutation types.
+// The last matching record wins, so the returned set is a snapshot of the effective state.
 func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
@@ -906,6 +912,8 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, Muta
 	return maps.All(results)
 }
 
+// LogModTime returns the log timestamp of the last record for the key, or
+// UnknownModTime if the key has no records.
 func (kv *keyValues) LogModTime(key string) int64 {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
@@ -918,6 +926,8 @@ func (kv *keyValues) LogModTime(key string) int64 {
 	return UnknownModTime
 }
 
+// FileModTime returns the value file's mtime in seconds, or UnknownModTime
+// (without an error) if the key has no value file.
 func (kv *keyValues) FileModTime(key string) (int64, error) {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
@@ -934,8 +944,8 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 	}
 }
 
-// Close releases the store's resources (the lock file and the root). It is
-// idempotent. File-backed operations after Close return ErrClosed; in-memory
+// Close releases the store's resources (the lock file and the root).
+// It is idempotent. File-backed operations after Close return ErrClosed; in-memory
 // reads (Len, Keys, Has, Since, LogModTime) still work
 func (kv *keyValues) Close() error {
 	kv.mtx.Lock()
