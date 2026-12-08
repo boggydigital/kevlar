@@ -1,8 +1,9 @@
 package kevlar
 
 const (
-	logRecordsFilename = "_log.gob"
-	lockFilename       = ".lock"
+	logRecordsFilename        = "_log.gob"
+	lockFilename              = ".lock"
+	corruptLogRecordsFilename = logRecordsFilename + ".corrupt"
 )
 
 type logRecord struct {

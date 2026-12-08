@@ -29,6 +29,7 @@ var (
 	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
 	ErrNilReader     = errors.New("kevlar: nil reader")
 	ErrClosed        = errors.New("kevlar: store is closed")
+	ErrLogCorrupt    = errors.New("kevlar: corrupt log")
 )
 
 // keyCharLimit bounds the key length.
@@ -125,6 +126,115 @@ func New(dir, ext string) (KeyValues, error) {
 	return kv, nil
 }
 
+// Repair rebuilds the log from the value files when the log is corrupt.
+// New fails with ErrLogCorrupt in that case; Repair is the explicit recovery
+// path. The corrupt log is copied to the quarantine filename for forensics
+// (never silently destroyed), then the log is rebuilt from the surviving value
+// files and rewritten atomically. Any ext-suffixed file in the directory is
+// treated as a live value: key = filename sans extension, hash = computed from
+// content, ts = file mtime (the original timestamps are unrecoverable). A file
+// whose stem is not a valid key aborts the repair. The store is reopened and
+// returned healthy; a healthy log is a no-op.
+func Repair(dir, ext string) (KeyValues, error) {
+
+	// make sure dir we're connecting to exists
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			return nil, err
+		}
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	// the lock file is opened once and held for the instance's lifetime;
+	// the flock is taken per mutation (see acquireStoreLock)
+	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+
+	kv := &keyValues{
+		dir:      dir,
+		ext:      ext,
+		root:     root,
+		lockFile: lockFile,
+		mtx:      new(sync.Mutex),
+	}
+
+	// hold the store lock through the load and reconcile pass so no other
+	// instance can be mid-mutation while we clean up
+	if err = kv.acquireStoreLock(); err != nil {
+		lockFile.Close()
+		root.Close()
+		return nil, err
+	}
+
+	repaired := false
+	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
+		if !errors.Is(err, ErrLogCorrupt) {
+			slog.Error("kevlar: log load failed", "dir", dir, "err", err)
+			kv.releaseStoreLock()
+			lockFile.Close()
+			root.Close()
+			return nil, err
+		}
+		// quarantine the corrupt log for forensics before it is overwritten
+		if err = kv.quarantineLog(); err != nil {
+			slog.Error("kevlar: quarantine failed", "dir", dir, "err", err)
+			kv.releaseStoreLock()
+			lockFile.Close()
+			root.Close()
+			return nil, err
+		}
+		records, err := kv.rebuildLog()
+		if err != nil {
+			slog.Error("kevlar: rebuild failed", "dir", dir, "err", err)
+			kv.releaseStoreLock()
+			lockFile.Close()
+			root.Close()
+			return nil, err
+		}
+		if err = kv.writeLogRecords(records); err != nil {
+			slog.Error("kevlar: repair write failed", "dir", dir, "err", err)
+			kv.releaseStoreLock()
+			lockFile.Close()
+			root.Close()
+			return nil, err
+		}
+		kv.log = records
+		repaired = true
+		slog.Info("kevlar: repair",
+			"dir", dir,
+			"quarantined", corruptLogRecordsFilename,
+			"records", len(records),
+		)
+	} else if err == nil {
+		slog.Debug("kevlar: repair skipped", "dir", dir)
+	}
+
+	if err = kv.reconcile(); err != nil {
+		slog.Error("kevlar: reconcile failed", "dir", dir, "err", err)
+		kv.releaseStoreLock()
+		lockFile.Close()
+		root.Close()
+		return nil, err
+	}
+
+	kv.releaseStoreLock()
+	if !repaired {
+		slog.Info("kevlar: opened",
+			"dir", dir,
+			"ext", ext,
+			"records", len(kv.log),
+		)
+	}
+	return kv, nil
+}
+
 func timeNow() int64 {
 	return time.Now().UTC().Unix()
 }
@@ -177,7 +287,7 @@ func (kv *keyValues) loadLogRecords() error {
 		// do nothing - empty log will be initialized later
 		kv.log = nil
 	} else if err != nil {
-		return err
+		return ErrLogCorrupt
 	}
 
 	kv.logSize = stat.Size()
@@ -263,6 +373,79 @@ func (kv *keyValues) reconcile() error {
 		)
 	}
 	return nil
+}
+
+// quarantineLog copies the corrupt log to the quarantine filename for forensics.
+// The copy is fatal: the corrupt log must not be silently destroyed, so a failed
+// quarantine aborts the repair and leaves the corrupt log in place
+func (kv *keyValues) quarantineLog() error {
+	src, err := kv.root.Open(logRecordsFilename)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := kv.root.OpenFile(corruptLogRecordsFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err = io.Copy(dst, src); err != nil {
+		dst.Close()
+		return err
+	}
+	if err = dst.Sync(); err != nil {
+		dst.Close()
+		return err
+	}
+	return dst.Close()
+}
+
+// rebuildLog rebuilds the log from the value files. Any ext-suffixed file in the
+// directory is treated as a live value: key = filename sans extension, hash =
+// computed from content, ts = file mtime (the original timestamps are unrecoverable).
+// A file whose stem is not a valid key aborts the repair. Temp files and the
+// quarantine file are skipped; the reconcile pass cleans up temp files afterwards
+func (kv *keyValues) rebuildLog() (logRecords, error) {
+	entries, err := os.ReadDir(kv.dir)
+	if err != nil {
+		return nil, err
+	}
+	records := make(logRecords, 0, len(entries))
+	for _, e := range entries {
+		name := e.Name()
+		if name == lockFilename || name == logRecordsFilename || name == corruptLogRecordsFilename {
+			continue
+		}
+		if strings.HasSuffix(name, newExt) {
+			continue
+		}
+		if kv.ext != "" && !strings.HasSuffix(name, kv.ext) {
+			continue
+		}
+		key, err := kv.validateKey(strings.TrimSuffix(name, kv.ext))
+		if err != nil {
+			return nil, err
+		}
+		f, err := kv.root.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		hash, err := sha256Bytes(f)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		stat, err := kv.root.Stat(name)
+		if err != nil {
+			return nil, err
+		}
+		records = append(records, &logRecord{
+			Id:   key,
+			Ts:   stat.ModTime().UTC().Unix(),
+			Mt:   Create,
+			Hash: hash,
+		})
+	}
+	return records, nil
 }
 
 func (kv *keyValues) valueFilename(key string) string {

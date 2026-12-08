@@ -746,6 +746,58 @@ func TestKeyValues_KeyTooLong(t *testing.T) {
 	testo.EqualValues(t, kv.Len(), 1)
 }
 
+func TestKeyValues_Repair(t *testing.T) {
+	// a corrupt log is detected as ErrLogCorrupt by New; Repair quarantines
+	// it and rebuilds the log from the value files
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+
+	err = kv.Set("a", strings.NewReader("aaa"))
+	testo.Error(t, err, false)
+	err = kv.Set("b", strings.NewReader("bbb"))
+	testo.Error(t, err, false)
+	err = kv.Close()
+	testo.Error(t, err, false)
+
+	// corrupt the log (torn write: truncated mid-stream)
+	data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
+	testo.Error(t, err, false)
+	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), data[:len(data)/2], 0644)
+	testo.Error(t, err, false)
+
+	// New fails loudly with ErrLogCorrupt
+	kv2, err := New(dir, GobExt)
+	testo.Nil(t, kv2, true)
+	testo.Error(t, err, true)
+	testo.EqualValues(t, errors.Is(err, ErrLogCorrupt), true)
+
+	// Repair quarantines the corrupt log and rebuilds from the value files
+	kv3, err := Repair(dir, GobExt)
+	testo.Nil(t, kv3, false)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv3.Len(), 2)
+	testo.EqualValues(t, kv3.Has("a"), true)
+	testo.EqualValues(t, kv3.Has("b"), true)
+	// hashes are rebuilt from content, so Verify passes
+	err = kv3.Verify("a")
+	testo.Error(t, err, false)
+	err = kv3.Verify("b")
+	testo.Error(t, err, false)
+	// the corrupt log is quarantined, not silently destroyed
+	_, err = os.Stat(filepath.Join(dir, corruptLogRecordsFilename))
+	testo.Error(t, err, false)
+	err = kv3.Close()
+	testo.Error(t, err, false)
+
+	// after repair the store reopens cleanly
+	kv4, err := New(dir, GobExt)
+	testo.Error(t, err, false)
+	testo.EqualValues(t, kv4.Len(), 2)
+	err = kv4.Close()
+	testo.Error(t, err, false)
+}
+
 func TestKeyValues_KeyLowercase(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	kv, err := New(dir, GobExt)
