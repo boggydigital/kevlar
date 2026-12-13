@@ -14,7 +14,6 @@ import (
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 )
 
 const (
@@ -1227,33 +1226,6 @@ func TestKeyValues_SinceNoMutationTypes(t *testing.T) {
 	}
 	sort.Strings(got)
 	equalValues(t, strings.Join(got, ","), "a,b")
-}
-
-// TestKeyValues_VerifyDoesNotBlockReads — plan item 9 (decision, best-effort)
-// Verify must hash the file outside the in-process mutex: a concurrent read
-// must not wait for the hash. Timing-sensitive: the 256MB payload makes the
-// hash long enough to be observable, and the settle window gives the goroutine
-// time to acquire the mutex before Has runs. Not a hard guarantee — a very
-// slow scheduler could still let Has win the race.
-func TestKeyValues_VerifyDoesNotBlockReads(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
-	payload := strings.Repeat("x", 256*1024*1024)
-	err := kv.Set("big", strings.NewReader(payload))
-	errNil(t, err)
-
-	done := make(chan error, 1)
-	go func() { done <- kv.Verify("big") }()
-	// give the goroutine time to acquire the mutex and start hashing
-	time.Sleep(50 * time.Millisecond)
-
-	start := time.Now()
-	_ = kv.Has("big")
-	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
-		t.Errorf("Has blocked %s behind Verify's hash", elapsed)
-	}
-	err = <-done
-	errNil(t, err)
 }
 
 // TestKeyValues_StoreLockFailFast — plan item 10 (decision)

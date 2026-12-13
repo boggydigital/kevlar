@@ -813,6 +813,7 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 }
 
 // Verify compares the current value file hash with the hash recorded in the log for the key.
+// The hash is computed outside the store lock, so concurrent reads are not blocked.
 // It is not transactional: a concurrent Set on another instance may change the file mid-check.
 // Returns nil if they match, ErrKeyNotFound if the key is not stored, and ErrValueMismatch if
 // the file is missing or its hash differs.
@@ -823,11 +824,12 @@ func (kv *keyValues) Verify(key string) error {
 	}
 	start := time.Now()
 	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
 	if kv.closed {
+		kv.mtx.Unlock()
 		return ErrClosed
 	}
 	if err := kv.loadLogRecords(); err != nil {
+		kv.mtx.Unlock()
 		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
 	}
@@ -840,10 +842,12 @@ func (kv *keyValues) Verify(key string) error {
 		}
 	}
 	if record == nil || record.Mt == Cut {
+		kv.mtx.Unlock()
 		return ErrKeyNotFound
 	}
-
+	// the hash is computed outside the lock, so concurrent reads are not blocked
 	rc, err := kv.root.Open(kv.valueFilename(key))
+	kv.mtx.Unlock()
 	if err != nil {
 		slog.Warn("kevlar: verify file missing", "dir", kv.dir, "key", key)
 		return ErrValueMismatch
