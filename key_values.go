@@ -20,10 +20,12 @@ import (
 const UnknownModTime = -1
 
 var (
-	ErrKeyReserved   = errors.New("kevlar: reserved key")
-	ErrKeyEmpty      = errors.New("kevlar: empty key")
-	ErrKeyTooLong    = errors.New("kevlar: key too long")
-	ErrKeyUnsafe     = errors.New("kevlar: unsafe key")
+	ErrKeyReserved = errors.New("kevlar: reserved key")
+	ErrKeyEmpty    = errors.New("kevlar: empty key")
+	ErrKeyTooLong  = errors.New("kevlar: key too long")
+	ErrKeyUnsafe   = errors.New("kevlar: unsafe key")
+	// returned by New, Repair, Set and Cut when another instance holds the store lock;
+	// the lock is non-blocking, so this is immediate rather than a wait
 	ErrStoreLocked   = errors.New("kevlar: store locked by another instance")
 	ErrKeyNotFound   = errors.New("kevlar: key not found")
 	ErrValueMismatch = errors.New("kevlar: value hash does not match log")
@@ -87,6 +89,9 @@ func validateExt(ext string) error {
 //
 // The store is designed for small stores: every mutation rewrites the log in full (O(n) read
 // + write, n = total records), so very large logs are not supported.
+//
+// If another instance holds the store lock, New returns ErrStoreLocked immediately —
+// the store is not opened. Retry with backoff or handle the error.
 func New(dir, ext string) (KeyValues, error) {
 	if err := validateExt(ext); err != nil {
 		return nil, err
@@ -162,6 +167,9 @@ func New(dir, ext string) (KeyValues, error) {
 // unrecoverable).
 // A file whose stem is not a valid key aborts the repair.
 // The store is reopened and returned healthy; a healthy log is a no-op.
+//
+// If another instance holds the store lock, Repair returns ErrStoreLocked immediately —
+// the store is not opened. Retry with backoff or handle the error.
 func Repair(dir, ext string) (KeyValues, error) {
 	if err := validateExt(ext); err != nil {
 		return nil, err
@@ -356,6 +364,14 @@ func (kv *keyValues) reloadForRead() {
 // mutation, so two instances on the same dir serialize their mutations
 // instead of clobbering each other's in-memory logs.
 // Caller must not hold kv.mtx before calling this
+//
+// The lock is taken non-blocking: if another instance holds the flock, this
+// returns ErrStoreLocked immediately rather than waiting. The caller decides
+// how to handle it (retry with backoff, drop, alert).
+//
+// Reads (Has, Get, Len, Keys, Since, LogModTime, FileModTime, Verify) do not take
+// the lock: they reload the log from disk without it, so they are never blocked by a
+// concurrent mutation.
 func (kv *keyValues) acquireStoreLock() error {
 	kv.mtx.Lock()
 	if kv.closed {
@@ -874,6 +890,10 @@ func (kv *keyValues) Verify(key string) error {
 // This is validated with a SHA-256 hash that is stored in the log.
 // The payload is streamed to a temp file while it is hashed; the temp file is moved
 // into place only if the value changed, so large values are not buffered in memory.
+//
+// If another instance holds the store lock, Set returns ErrStoreLocked immediately —
+// the payload is not written and no log record is written. Retry with backoff or
+// handle the error.
 func (kv *keyValues) Set(key string, reader io.Reader) error {
 	key, err := kv.validateKey(key)
 	if err != nil {
@@ -961,6 +981,9 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 // Cut removes the value from storage in the following sequence of events:
 // - Cut operation log value is added
 // - stored value is removed
+//
+// If another instance holds the store lock, Cut returns ErrStoreLocked immediately —
+// nothing is removed and no log record is written. Retry with backoff or handle the error.
 func (kv *keyValues) Cut(key string) error {
 	key, err := kv.validateKey(key)
 	if err != nil {
