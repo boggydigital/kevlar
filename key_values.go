@@ -30,6 +30,7 @@ var (
 	ErrNilReader     = errors.New("kevlar: nil reader")
 	ErrClosed        = errors.New("kevlar: store is closed")
 	ErrLogCorrupt    = errors.New("kevlar: corrupt log")
+	ErrExtInvalid    = errors.New("kevlar: invalid extension")
 )
 
 // keyCharLimit bounds the key length.
@@ -48,6 +49,27 @@ type keyValues struct {
 	closed   bool
 	logSize  int64
 	logMtime time.Time
+	logStat  os.FileInfo
+}
+
+// validateExt rejects extensions that would break the store's filename mapping:
+// empty, dotless, containing a path separator, or the names the store uses itself
+// (.new temp files, .lock, .corrupt quarantine).
+func validateExt(ext string) error {
+	if ext == "" {
+		return ErrExtInvalid
+	}
+	if !strings.HasPrefix(ext, ".") {
+		return ErrExtInvalid
+	}
+	if strings.ContainsAny(ext, `/\`) {
+		return ErrExtInvalid
+	}
+	switch ext {
+	case ".new", ".lock", ".corrupt":
+		return ErrExtInvalid
+	}
+	return nil
 }
 
 // New connects a new local key value storage at the specified directory and will use the
@@ -56,6 +78,9 @@ type keyValues struct {
 // value files from a crashed Set) and temp files left behind by interrupted writes, so
 // backups and other data should live outside the store directory.
 //
+// The extension must start with a dot, contain no path separators, and not be a name the
+// store uses itself (.new, .lock, .corrupt).
+//
 // Keys must be [A-Za-z0-9_-], at most 128 chars - the store is designed for small keys
 // (identities like int64 or UUID). Keys are case-sensitive.
 // Keys are mapped 1:1 to value filenames (key + ext), so the filename is always the key.
@@ -63,6 +88,9 @@ type keyValues struct {
 // The store is designed for small stores: every mutation rewrites the log in full (O(n) read
 // + write, n = total records), so very large logs are not supported.
 func New(dir, ext string) (KeyValues, error) {
+	if err := validateExt(ext); err != nil {
+		return nil, err
+	}
 
 	// make sure dir we're connecting to exists
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -135,6 +163,9 @@ func New(dir, ext string) (KeyValues, error) {
 // A file whose stem is not a valid key aborts the repair.
 // The store is reopened and returned healthy; a healthy log is a no-op.
 func Repair(dir, ext string) (KeyValues, error) {
+	if err := validateExt(ext); err != nil {
+		return nil, err
+	}
 
 	// make sure dir we're connecting to exists
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -268,12 +299,14 @@ func (kv *keyValues) loadLogRecords() error {
 	if os.IsNotExist(err) {
 		kv.log = nil
 		kv.logSize, kv.logMtime = 0, time.Time{}
+		kv.logStat = nil
 		return nil
 	} else if err != nil {
 		return err
 	}
 
-	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) {
+	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) &&
+		kv.logStat != nil && os.SameFile(kv.logStat, stat) {
 		return nil
 	}
 
@@ -298,6 +331,7 @@ func (kv *keyValues) loadLogRecords() error {
 
 	kv.logSize = stat.Size()
 	kv.logMtime = stat.ModTime()
+	kv.logStat = stat
 
 	slog.Debug("kevlar: log reload",
 		"dir", kv.dir,
@@ -336,7 +370,12 @@ func (kv *keyValues) releaseStoreLock() {
 // The store owns the directory: files with no alive record are deleted here.
 // Backups and other data should live outside the store directory
 func (kv *keyValues) reconcile() error {
-	entries, err := os.ReadDir(kv.dir)
+	dirFile, err := kv.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return err
 	}
@@ -529,7 +568,7 @@ func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
 }
 
 func (kv *keyValues) syncDir() error {
-	dirFile, err := os.Open(kv.dir)
+	dirFile, err := kv.root.Open(".")
 	if err != nil {
 		return err
 	}
@@ -682,12 +721,20 @@ func (kv *keyValues) Len() int {
 	return len(kv.keysLocked())
 }
 
-// Keys returns an iterator over the stored keys.
+// Keys returns an iterator over the stored keys in sorted order.
 // The iterator is a snapshot taken under the mutex at call time, not a live view of the store.
 func (kv *keyValues) Keys() iter.Seq[string] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
-	return maps.Keys(kv.keysLocked())
+	keys := slices.Collect(maps.Keys(kv.keysLocked()))
+	slices.Sort(keys)
+	return func(yield func(string) bool) {
+		for _, key := range keys {
+			if !yield(key) {
+				return
+			}
+		}
+	}
 }
 
 func (kv *keyValues) hasLocked(key string) bool {
@@ -796,6 +843,9 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	if err != nil {
 		return err
 	}
+	if reader == nil {
+		return ErrNilReader
+	}
 	start := time.Now()
 	if err := kv.acquireStoreLock(); err != nil {
 		return err
@@ -805,9 +855,6 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	if err := kv.loadLogRecords(); err != nil {
 		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
-	}
-	if reader == nil {
-		return ErrNilReader
 	}
 	buf := new(bytes.Buffer)
 	tr := io.TeeReader(reader, buf)
@@ -943,7 +990,7 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 	}
 	key, err := kv.validateKey(key)
 	if err != nil {
-		return UnknownModTime, nil
+		return UnknownModTime, err
 	}
 	if stat, err := kv.root.Stat(kv.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil

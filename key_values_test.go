@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -1012,4 +1015,333 @@ func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 	errNil(t, err)
 	equalValues(t, kv2.Has("ABC"), true)
 	equalValues(t, kv2.Has("abc"), false)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 correctness-finding tests (plan items 1-12).
+// Each test is commented with the plan item it covers. Tests for items that
+// are not yet implemented are expected to fail; the O_TRUNC regression test
+// (item 1) passes already.
+// ---------------------------------------------------------------------------
+
+// TestKeyValues_StaleTempFileDifferentLength — plan item 1 (O_TRUNC)
+// Regression test: a crashed write leaves a .new temp file behind; a later
+// Set of a shorter value must truncate it, not leave trailing bytes behind
+// the new content. Passes already (O_TRUNC fix applied).
+func TestKeyValues_StaleTempFileDifferentLength(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+
+	// plant a stale temp file longer than the value we will write
+	err := os.WriteFile(filepath.Join(dir, "key.gob.new"), []byte(strings.Repeat("x", 4096)), 0644)
+	errNil(t, err)
+
+	err = kv.Set("key", strings.NewReader("short"))
+	errNil(t, err)
+
+	// the value file must contain exactly the new content
+	data, err := os.ReadFile(filepath.Join(dir, "key.gob"))
+	errNil(t, err)
+	equalValues(t, string(data), "short")
+	err = kv.Verify("key")
+	errNil(t, err)
+}
+
+// TestKeyValues_LogIdentityInode — plan item 2
+// An instance that cached the log must not serve a stale log after another
+// instance rewrites it to the same size inside the mtime tick.
+func TestKeyValues_LogIdentityInode(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv1 := newKeyValues(t, dir, GobExt)
+
+	// same-size content: the log is rewritten with the same size
+	err := kv1.Set("key", strings.NewReader("aaa"))
+	errNil(t, err)
+	err = kv1.Set("key", strings.NewReader("bbb"))
+	errNil(t, err)
+
+	// a second instance caches the log
+	kv2 := newKeyValues(t, dir, GobExt)
+	equalValues(t, kv2.Has("key"), true)
+
+	// instance 1 rewrites the log again with the same size
+	err = kv1.Set("key", strings.NewReader("ccc"))
+	errNil(t, err)
+
+	// roll the log mtime back to kv2's cached value so the size+mtime cache
+	// check cannot tell the rewrite from the cached log
+	logPath := filepath.Join(dir, logRecordsFilename)
+	err = os.Chtimes(logPath, kv2.logMtime, kv2.logMtime)
+	errNil(t, err)
+
+	// instance 2 must reload, not serve its stale cached log
+	err = kv2.Set("other", strings.NewReader("zzz"))
+	errNil(t, err)
+
+	// a fresh instance must see the correct hash for "key"
+	kv3 := newKeyValues(t, dir, GobExt)
+	equalValues(t, kv3.Has("key"), true)
+	equalValues(t, kv3.Has("other"), true)
+	err = kv3.Verify("key")
+	errNil(t, err)
+}
+
+// TestKeyValues_ReconcileConfinedToRoot — plan item 3
+// reconcile must confine deletion to the root handle: a directory swapped
+// via symlink between open and use must not be acted on.
+func TestKeyValues_ReconcileConfinedToRoot(t *testing.T) {
+	realDir := filepath.Join(t.TempDir(), "real")
+	err := os.MkdirAll(realDir, 0755)
+	errNil(t, err)
+	dir := filepath.Join(t.TempDir(), "link")
+	err = os.Symlink(realDir, dir)
+	errNil(t, err)
+	kv := newKeyValues(t, dir, GobExt)
+
+	// plant an orphan (no alive record) in the real store
+	orphan := filepath.Join(realDir, "orphan.gob")
+	err = os.WriteFile(orphan, []byte("orphan"), 0644)
+	errNil(t, err)
+
+	// re-point the symlink at an unrelated directory with its own file
+	// (a different name, so the buggy path cannot delete the real orphan
+	// by accident)
+	decoyDir := filepath.Join(t.TempDir(), "decoy")
+	err = os.MkdirAll(decoyDir, 0755)
+	errNil(t, err)
+	decoy := filepath.Join(decoyDir, "decoy.gob")
+	err = os.WriteFile(decoy, []byte("decoy"), 0644)
+	errNil(t, err)
+	err = os.Remove(dir)
+	errNil(t, err)
+	err = os.Symlink(decoyDir, dir)
+	errNil(t, err)
+
+	// reconcile must run against the root handle, not the path: the decoy's
+	// file must not be acted on
+	err = kv.reconcile()
+
+	// the real store's orphan is deleted; the decoy is untouched
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Errorf("reconcile should delete the real store's orphan, err=%v", err)
+	}
+	if _, err := os.Stat(decoy); err != nil {
+		t.Errorf("reconcile should not touch the decoy, err=%v", err)
+	}
+	// a spurious reconcile error (e.g. from acting on the decoy's file)
+	// must not be reported either
+	if err != nil {
+		t.Errorf("reconcile must not error on a swapped directory: %v", err)
+	}
+}
+
+// TestKeyValues_ExtValidation — plan item 4
+// Empty, dotless, separator-containing or internal-name extensions are
+// rejected by New and Repair; a valid extension is accepted.
+func TestKeyValues_ExtValidation(t *testing.T) {
+	badExts := []string{"", "gob", ".gob/x", ".new", ".lock", ".corrupt"}
+	for _, ext := range badExts {
+		t.Run("new "+strconv.Quote(ext), func(t *testing.T) {
+			kv, err := New(filepath.Join(t.TempDir(), testDir), ext)
+			errNonNil(t, err)
+			isNil(t, kv, true)
+		})
+		t.Run("repair "+strconv.Quote(ext), func(t *testing.T) {
+			kv, err := Repair(filepath.Join(t.TempDir(), testDir), ext)
+			errNonNil(t, err)
+			isNil(t, kv, true)
+		})
+	}
+	t.Run(".gob", func(t *testing.T) {
+		kv, err := New(filepath.Join(t.TempDir(), testDir), ".gob")
+		errNil(t, err)
+		isNil(t, kv, false)
+		err = kv.Close()
+		errNil(t, err)
+	})
+}
+
+// TestKeyValues_NilReaderBeforeLock — plan item 5
+// The nil-reader check must happen before the store lock is taken: a nil
+// reader must fail fast with ErrNilReader, not ErrStoreLocked.
+func TestKeyValues_NilReaderBeforeLock(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+
+	// hold the flock raw so acquireStoreLock fails
+	lockFile, err := os.OpenFile(filepath.Join(dir, lockFilename), os.O_RDWR, 0)
+	errNil(t, err)
+	defer lockFile.Close()
+	err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	errNil(t, err)
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	// a nil reader must return ErrNilReader, not ErrStoreLocked
+	err = kv.Set("key", nil)
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrNilReader), true)
+}
+
+// TestKeyValues_FileModTimeInvalidKey — plan item 6
+// FileModTime must return the error for an invalid key, consistent with
+// Get/Verify/Set, instead of (UnknownModTime, nil).
+func TestKeyValues_FileModTimeInvalidKey(t *testing.T) {
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	_, err := kv.FileModTime("a b")
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
+}
+
+// TestKeyValues_KeysSorted — plan item 7
+// Keys must be returned in sorted order so callers can print or diff them.
+func TestKeyValues_KeysSorted(t *testing.T) {
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	errNil(t, kv.Set("b", strings.NewReader("b")))
+	errNil(t, kv.Set("a", strings.NewReader("a")))
+	errNil(t, kv.Set("c", strings.NewReader("c")))
+
+	var keys []string
+	for key := range kv.Keys() {
+		keys = append(keys, key)
+	}
+	equalValues(t, strings.Join(keys, ","), "a,b,c")
+}
+
+// TestKeyValues_SinceNoMutationTypes — plan item 8 (decision)
+// Since with no mutation types must return all records since ts.
+// Decision pending: treat empty as "all" (lean) vs document as-is.
+func TestKeyValues_SinceNoMutationTypes(t *testing.T) {
+	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	errNil(t, kv.Set("a", strings.NewReader("a")))
+	errNil(t, kv.Set("b", strings.NewReader("b")))
+
+	var got []string
+	for key, _ := range kv.Since(0) {
+		got = append(got, key)
+	}
+	sort.Strings(got)
+	equalValues(t, strings.Join(got, ","), "a,b")
+}
+
+// TestKeyValues_VerifyDoesNotBlockReads — plan item 9 (decision, best-effort)
+// Verify must hash the file outside the in-process mutex: a concurrent read
+// must not wait for the hash. Timing-sensitive: the 256MB payload makes the
+// hash long enough to be observable, and the settle window gives the goroutine
+// time to acquire the mutex before Has runs. Not a hard guarantee — a very
+// slow scheduler could still let Has win the race.
+func TestKeyValues_VerifyDoesNotBlockReads(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+	payload := strings.Repeat("x", 256*1024*1024)
+	err := kv.Set("big", strings.NewReader(payload))
+	errNil(t, err)
+
+	done := make(chan error, 1)
+	go func() { done <- kv.Verify("big") }()
+	// give the goroutine time to acquire the mutex and start hashing
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	_ = kv.Has("big")
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("Has blocked %s behind Verify's hash", elapsed)
+	}
+	err = <-done
+	errNil(t, err)
+}
+
+// TestKeyValues_StoreLockFailFast — plan item 10 (decision)
+// Fail-fast: a writer that finds the store locked gets ErrStoreLocked.
+// Decision pending: keep fail-fast + doc (lean) vs blocking.
+func TestKeyValues_StoreLockFailFast(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+
+	// hold the flock raw so acquireStoreLock fails
+	lockFile, err := os.OpenFile(filepath.Join(dir, lockFilename), os.O_RDWR, 0)
+	errNil(t, err)
+	defer lockFile.Close()
+	err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	errNil(t, err)
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	err = kv.Set("key", strings.NewReader("x"))
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrStoreLocked), true)
+}
+
+// TestKeyValues_StaleReadsAcrossInstances — plan item 11 (decision)
+// A second instance must see the first instance's writes.
+// Decision pending: LOCK_SH + reload (lean) vs document snapshot semantics.
+func TestKeyValues_StaleReadsAcrossInstances(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv1, err := New(dir, GobExt)
+	errNil(t, err)
+	err = kv1.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+
+	// a second instance opens the log — it sees "key"
+	kv2, err := New(dir, GobExt)
+	errNil(t, err)
+	equalValues(t, kv2.Has("key"), true)
+
+	// instance 1 adds a new key; instance 2 must see it
+	err = kv1.Set("newkey", strings.NewReader("new"))
+	errNil(t, err)
+	equalValues(t, kv2.Has("newkey"), true)
+}
+
+// TestKeyValues_DedupMissingFile — plan item 12 (decision)
+// Dedup must not skip a rewrite when the value file is gone: a crashed Set
+// can leave the log record in place with the file missing.
+// Decision pending: dedup checks file exists+size (lean) vs reconcile hashes.
+func TestKeyValues_DedupMissingFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+
+	err := kv.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+
+	// delete the value file behind the store's back
+	err = os.Remove(filepath.Join(dir, "key.gob"))
+	errNil(t, err)
+
+	// setting the same content again must rewrite the file
+	err = kv.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+
+	// the file must exist again with the right content
+	rc, err := kv.Get("key")
+	errNil(t, err)
+	if rc == nil {
+		return
+	}
+	data, err := io.ReadAll(rc)
+	errNil(t, err)
+	errNil(t, rc.Close())
+	equalValues(t, string(data), "content")
+}
+
+// TestKeyValues_DedupAlteredFile — plan item 12 (decision)
+// Dedup must not skip a rewrite when the value file was altered behind the
+// store's back (different size). A same-size alteration is Verify's job,
+// not dedup's cheap size check.
+func TestKeyValues_DedupAlteredFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	kv := newKeyValues(t, dir, GobExt)
+
+	err := kv.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+
+	// alter the file behind the store's back (different size)
+	err = os.WriteFile(filepath.Join(dir, "key.gob"), []byte("tampered"), 0644)
+	errNil(t, err)
+
+	// setting the same content again must rewrite the file
+	err = kv.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+
+	// Verify must pass: the file matches the log hash
+	err = kv.Verify("key")
+	errNil(t, err)
 }
