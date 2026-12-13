@@ -565,16 +565,30 @@ func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
 		return err
 	}
 
-	if _, err = kv.root.Stat(newName); err != nil {
+	return kv.moveIntoPlace(newName, name)
+}
+
+// moveIntoPlace moves the temp file into place and fsyncs the directory so the rename is durable
+func (kv *keyValues) moveIntoPlace(newName, name string) error {
+	if _, err := kv.root.Stat(newName); err != nil {
 		return err
 	}
-
-	if err = kv.root.Rename(newName, name); err != nil {
+	if err := kv.root.Rename(newName, name); err != nil {
 		return err
 	}
-
-	// fsync the directory so the rename is durable
 	return kv.syncDir()
+}
+
+// valueFileIntact reports whether the value file exists and holds exactly the payload size.
+// The log hash is the cheap dedup signal, but the file may be missing or altered behind the
+// store's back; a missing file or a size mismatch means the payload must be rewritten.
+// A same-size alteration is Verify's job, not dedup's cheap size check.
+func (kv *keyValues) valueFileIntact(key string, size int64) bool {
+	stat, err := kv.root.Stat(kv.valueFilename(key))
+	if err != nil {
+		return false
+	}
+	return stat.Size() == size
 }
 
 func (kv *keyValues) syncDir() error {
@@ -854,7 +868,8 @@ func (kv *keyValues) Verify(key string) error {
 
 // Set writes the value to storage if the value has changed since the last time it was written.
 // This is validated with a SHA-256 hash that is stored in the log.
-// The whole payload is buffered in memory before writing, so very large values are not supported.
+// The payload is streamed to a temp file while it is hashed; the temp file is moved
+// into place only if the value changed, so large values are not buffered in memory.
 func (kv *keyValues) Set(key string, reader io.Reader) error {
 	key, err := kv.validateKey(key)
 	if err != nil {
@@ -873,19 +888,39 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
 	}
-	buf := new(bytes.Buffer)
-	tr := io.TeeReader(reader, buf)
 
-	// check if value already exists and has the same hash
-	hash, err := sha256Bytes(tr)
+	// stream the payload to a temp file while hashing it; the temp file is
+	// moved into place only if the value actually changed
+	newName := kv.valueFilename(key) + newExt
+	newFile, err := kv.createWriteOnlyFile(newName)
 	if err != nil {
-		slog.Error("kevlar: hash read failed", "dir", kv.dir, "key", key, "err", err)
+		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
+		return err
+	}
+	hash := sha256.New()
+	size, err := io.Copy(io.MultiWriter(newFile, hash), reader)
+	if err != nil {
+		newFile.Close()
+		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
+		return err
+	}
+	if err = newFile.Sync(); err != nil {
+		newFile.Close()
+		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
+		return err
+	}
+	if err = newFile.Close(); err != nil {
+		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
+	hashBytes := hash.Sum(nil)
 	currentHash := kv.currentHash(key)
 
-	if slices.Equal(hash, currentHash) {
+	if slices.Equal(hashBytes, currentHash) && kv.valueFileIntact(key, size) {
+		// the payload matches the log hash and the value file is intact:
+		// discard the temp file and skip the write
+		kv.root.Remove(newName)
 		slog.Debug("kevlar: set skipped",
 			"key", key,
 			"deduped", true,
@@ -894,16 +929,16 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		return nil
 	}
 
-	if err = kv.writeAtomically(kv.valueFilename(key), buf); err != nil {
+	if err = kv.moveIntoPlace(newName, kv.valueFilename(key)); err != nil {
 		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
 	switch kv.hasLocked(key) {
 	case true:
-		err = kv.updateLogRecord(key, hash)
+		err = kv.updateLogRecord(key, hashBytes)
 	default:
-		err = kv.createLogRecord(key, hash)
+		err = kv.createLogRecord(key, hashBytes)
 	}
 	if err != nil {
 		slog.Error("kevlar: log record failed", "dir", kv.dir, "key", key, "err", err)
@@ -912,7 +947,7 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 
 	slog.Debug("kevlar: set",
 		"key", key,
-		"bytes", buf.Len(),
+		"bytes", size,
 		"deduped", false,
 		"duration_ms", time.Since(start).Milliseconds(),
 	)
