@@ -287,12 +287,13 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 }
 
 // loadLogRecords reads the log from disk.
-// Caller must hold kv.mtx and the store lock (see acquireStoreLock); New calls it before the
-// instance is shared, so no locking is needed there
+// Caller must hold kv.mtx. Mutations call it holding the store lock (see acquireStoreLock);
+// reads call it without the lock, since the log is rewritten atomically and a read sees
+// either the old or the new log. New calls it before the instance is shared, so no
+// locking is needed there
 //
-// The read is skipped when the log is unchanged since the last load (the
-// flock is held, so the file cannot change under us): kv.log stays
-// authoritative and the mutation avoids a full read+decode
+// The read is skipped when the log is unchanged since the last load (size + mtime + inode):
+// kv.log stays authoritative and the caller avoids a full read+decode
 func (kv *keyValues) loadLogRecords() error {
 
 	stat, err := kv.root.Stat(logRecordsFilename)
@@ -339,6 +340,15 @@ func (kv *keyValues) loadLogRecords() error {
 	)
 
 	return nil
+}
+
+// reloadForRead refreshes the in-memory log for the read path. The store lock is not taken:
+// mutations rewrite the log atomically, so a read sees either the old or the new log.
+// A failed reload is not reported: the snapshot is served instead.
+func (kv *keyValues) reloadForRead() {
+	if err := kv.loadLogRecords(); err != nil {
+		slog.Debug("kevlar: log reload failed, serving snapshot", "dir", kv.dir, "err", err)
+	}
 }
 
 // acquireStoreLock takes the in-process mutex and the inter-instance flock
@@ -718,6 +728,7 @@ func (kv *keyValues) keysLocked() map[string]any {
 func (kv *keyValues) Len() int {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	kv.reloadForRead()
 	return len(kv.keysLocked())
 }
 
@@ -726,6 +737,7 @@ func (kv *keyValues) Len() int {
 func (kv *keyValues) Keys() iter.Seq[string] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	kv.reloadForRead()
 	keys := slices.Collect(maps.Keys(kv.keysLocked()))
 	slices.Sort(keys)
 	return func(yield func(string) bool) {
@@ -753,6 +765,7 @@ func (kv *keyValues) Has(key string) bool {
 	if err != nil {
 		return false
 	}
+	kv.reloadForRead()
 	return kv.hasLocked(key)
 }
 
@@ -799,6 +812,10 @@ func (kv *keyValues) Verify(key string) error {
 	defer kv.mtx.Unlock()
 	if kv.closed {
 		return ErrClosed
+	}
+	if err := kv.loadLogRecords(); err != nil {
+		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
+		return err
 	}
 
 	var record *logRecord
@@ -949,14 +966,15 @@ func (kv *keyValues) Cut(key string) error {
 }
 
 // Since returns the effective mutation type per key for records at or after ts, filtered by
-// the given mutation types.
+// the given mutation types. With no mutation types, all records are returned.
 // The last matching record wins, so the returned set is a snapshot of the effective state.
 func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
+	kv.reloadForRead()
 	results := make(map[string]MutationType)
 	for _, lr := range kv.log {
-		if lr.Ts >= ts && slices.Contains(mts, lr.Mt) {
+		if lr.Ts >= ts && (len(mts) == 0 || slices.Contains(mts, lr.Mt)) {
 			results[lr.Id] = lr.Mt
 		}
 	}
@@ -972,6 +990,7 @@ func (kv *keyValues) LogModTime(key string) int64 {
 	if err != nil {
 		return UnknownModTime
 	}
+	kv.reloadForRead()
 	for _, lr := range slices.Backward(kv.log) {
 		if lr.Id == key {
 			return lr.Ts
