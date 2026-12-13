@@ -21,8 +21,8 @@ const (
 	testDir = "kevlar_test"
 )
 
-// mockKeyValues returns a keyValues with a preloaded in-memory log and no
-// value files. The log contains:
+// mockKeyValues returns a keyValues with a preloaded in-memory log persisted to disk,
+// with no value files. The log contains:
 // > create "1" @ts1, create "2" @ts2, update "2" @ts3, create "3" @ts4, cut "1" @ts5
 // so the effective key set is {"2", "3"}. All Since/Len/FileModTime
 // expectations are expressed against these records
@@ -41,7 +41,7 @@ func mockKeyValues(t *testing.T) *keyValues {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lockFile.Close() })
-	return &keyValues{
+	kv := &keyValues{
 		dir:      dir,
 		ext:      GobExt,
 		root:     root,
@@ -75,6 +75,11 @@ func mockKeyValues(t *testing.T) *keyValues {
 		},
 		mtx: new(sync.Mutex),
 	}
+	// write the log to disk so the read path reloads it like a real instance does
+	if err := kv.writeLogRecords(kv.log); err != nil {
+		t.Fatal(err)
+	}
+	return kv
 }
 
 // newKeyValues returns a New-produced KeyValues asserted to *keyValues for
@@ -204,44 +209,45 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 func TestKeyValues_Since(t *testing.T) {
 	// expectations assume the mockKeyValues log:
 	// create "1" @1, create "2" @2, update "2" @3, create "3" @4, cut "1" @5
+	// empty mts means all records
 	tests := []struct {
 		since int64
 		mts   []MutationType
 		exp   map[string]MutationType
 	}{
-		{-1, []MutationType{}, map[string]MutationType{}},
+		{-1, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 		{-1, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
 		{-1, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
 		{-1, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
-		{0, []MutationType{}, map[string]MutationType{}},
+		{0, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 		{0, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
 		{0, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
 		{0, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
-		{1, []MutationType{}, map[string]MutationType{}},
+		{1, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 		{1, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
 		{1, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
 		{1, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
-		{2, []MutationType{}, map[string]MutationType{}},
+		{2, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 		{2, []MutationType{Create}, map[string]MutationType{"2": Create, "3": Create}},
 		{2, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{2, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
-		{3, []MutationType{}, map[string]MutationType{}},
+		{3, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 		{3, []MutationType{Create}, map[string]MutationType{"3": Create}},
 		{3, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{3, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
-		// ts 4: key "1" only appears when its cut (@5) matches the filter
-		{4, []MutationType{}, map[string]MutationType{}},
+		// ts 4: key "1" appears via its cut (@5) in range
+		{4, []MutationType{}, map[string]MutationType{"1": Cut, "3": Create}},
 		{4, []MutationType{Create}, map[string]MutationType{"3": Create}},
 		{4, []MutationType{Create, Update}, map[string]MutationType{"3": Create}},
 		{4, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "3": Create}},
 
 		// ts 5: only the cut of key "1" is in range
-		{5, []MutationType{}, map[string]MutationType{}},
+		{5, []MutationType{}, map[string]MutationType{"1": Cut}},
 		{5, []MutationType{Create}, map[string]MutationType{}},
 		{5, []MutationType{Create, Update}, map[string]MutationType{}},
 		{5, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut}},
@@ -300,9 +306,9 @@ func TestKeyValues_Len(t *testing.T) {
 func TestKeyValues_FileModTime(t *testing.T) {
 	start := timeNow()
 	kv := mockKeyValues(t)
-	// persist the mock log to disk without adding a record (also exercises
-	// the writeLogRecord(nil) path); Set below then performs an Update for
-	// the preloaded key "1"
+	// re-persist the mock log without adding a record (also exercises the
+	// writeLogRecord(nil) path); Set below then performs an Update for the
+	// preloaded key "1"
 	errNil(t, kv.writeLogRecord(nil))
 
 	errNil(t, kv.Set("1", strings.NewReader("one")))
