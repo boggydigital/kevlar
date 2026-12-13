@@ -245,7 +245,8 @@ func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
 	// - existing log is in good condition and is only missing that last attempted operation
 	// - it's unclear what state existing file is, so it's not worth trying to salvage it
 	// - instead we're just ignoring it to avoid blocking (hopefully) good operations
-	return kv.root.OpenFile(name, os.O_CREATE|os.O_WRONLY, 0644)
+	// O_TRUNC is required: a leftover file must not leave trailing bytes behind the new content
+	return kv.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 }
 
 func sha256Bytes(reader io.Reader) ([]byte, error) {
