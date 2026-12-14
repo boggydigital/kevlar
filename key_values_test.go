@@ -76,6 +76,8 @@ func mockKeyValues(t *testing.T) *keyValues {
 		},
 		mtx: new(sync.Mutex),
 	}
+	// rebuild the index from the preloaded log
+	kv.setLog(kv.log)
 	// write the log to disk so the read path reloads it like a real instance does
 	if err := kv.writeLogRecords(kv.log); err != nil {
 		t.Fatal(err)

@@ -45,16 +45,18 @@ var (
 const keyCharLimit = 128
 
 type keyValues struct {
-	dir      string
-	ext      string
-	root     *os.Root
-	lockFile *os.File
-	log      logRecords
-	mtx      *sync.Mutex
-	closed   bool
-	logSize  int64
-	logMtime time.Time
-	logStat  os.FileInfo
+	dir       string
+	ext       string
+	root      *os.Root
+	lockFile  *os.File
+	log       logRecords
+	index     map[string]*logRecord
+	liveCount int
+	mtx       *sync.Mutex
+	closed    bool
+	logSize   int64
+	logMtime  time.Time
+	logStat   os.FileInfo
 }
 
 // validateExt rejects extensions that would break the store's filename mapping:
@@ -153,7 +155,7 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 		if err = kv.writeLogRecords(records); err != nil {
 			return nil, err
 		}
-		kv.log = records
+		kv.setLog(records)
 		slog.Debug("kevlar: repair",
 			"dir", dir,
 			"quarantined", corruptLogRecordsFilename,
@@ -226,6 +228,21 @@ func debugf(start time.Time, msg string, keysAndValues ...any) {
 	slog.Debug(msg, args...)
 }
 
+// setLog replaces the in-memory log and rebuilds the index and live count from it.
+func (kv *keyValues) setLog(records logRecords) {
+	kv.log = records
+	kv.index = make(map[string]*logRecord, len(records))
+	for _, lr := range records {
+		kv.index[lr.Id] = lr
+	}
+	kv.liveCount = 0
+	for _, lr := range kv.index {
+		if lr.Mt != Cut {
+			kv.liveCount++
+		}
+	}
+}
+
 func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
 	// not using O_EXCL intentionally here (meaning new file will be created even if the old exists)
 	// existing file presence would indicate an incomplete write (crash) during previous operation
@@ -255,7 +272,7 @@ func (kv *keyValues) loadLogRecords() error {
 
 	stat, err := kv.root.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
-		kv.log = nil
+		kv.setLog(nil)
 		kv.logSize, kv.logMtime = 0, time.Time{}
 		kv.logStat = nil
 		return nil
@@ -283,9 +300,11 @@ func (kv *keyValues) loadLogRecords() error {
 
 	// any decode error is corruption: a valid stream always carries type
 	// definitions, so even an empty message (byteCount 0) is invalid
-	if err = gob.NewDecoder(logFile).Decode(&kv.log); err != nil {
+	var records logRecords
+	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
 		return ErrLogCorrupt
 	}
+	kv.setLog(records)
 
 	kv.logSize = stat.Size()
 	kv.logMtime = stat.ModTime()
@@ -356,8 +375,10 @@ func (kv *keyValues) reconcile() error {
 	}
 
 	owned := make(map[string]bool)
-	for key := range kv.keysLocked() {
-		owned[kv.valueFilename(key)] = true
+	for key, rec := range kv.index {
+		if rec.Mt != Cut {
+			owned[kv.valueFilename(key)] = true
+		}
 	}
 
 	var deleted []string
@@ -582,7 +603,7 @@ func (kv *keyValues) createLogRecord(key string, hash []byte) error {
 	if err := kv.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	kv.log = newLog
+	kv.setLog(newLog)
 	return nil
 }
 
@@ -610,7 +631,7 @@ func (kv *keyValues) updateLogRecord(key string, hash []byte) error {
 	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	kv.log = compactedLogRecords
+	kv.setLog(compactedLogRecords)
 	return nil
 }
 
@@ -637,7 +658,7 @@ func (kv *keyValues) cutLogRecord(key string) error {
 	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	kv.log = compactedLogRecords
+	kv.setLog(compactedLogRecords)
 	return nil
 }
 
@@ -658,7 +679,7 @@ func (kv *keyValues) writeLogRecord(rec *logRecord) error {
 	if err := kv.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	kv.log = newLog
+	kv.setLog(newLog)
 	return nil
 }
 
@@ -680,35 +701,18 @@ func (kv *keyValues) writeLogRecords(records logRecords) error {
 }
 
 func (kv *keyValues) currentHash(key string) []byte {
-	for _, lr := range slices.Backward(kv.log) {
-		if lr.Id == key {
-			// that should work even if the log record is Cut type
-			return lr.Hash
-		}
+	if rec, ok := kv.index[key]; ok {
+		// that should work even if the log record is Cut type
+		return rec.Hash
 	}
-
 	return nil
-}
-
-func (kv *keyValues) keysLocked() map[string]any {
-	keys := make(map[string]any)
-
-	for _, lr := range kv.log {
-		if lr.Mt == Cut {
-			delete(keys, lr.Id)
-			continue
-		}
-		keys[lr.Id] = nil
-	}
-
-	return keys
 }
 
 func (kv *keyValues) Len() int {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
 	kv.reloadForRead()
-	return len(kv.keysLocked())
+	return kv.liveCount
 }
 
 // Keys returns an iterator over the stored keys in sorted order.
@@ -717,7 +721,12 @@ func (kv *keyValues) Keys() iter.Seq[string] {
 	kv.mtx.Lock()
 	defer kv.mtx.Unlock()
 	kv.reloadForRead()
-	keys := slices.Collect(maps.Keys(kv.keysLocked()))
+	keys := make([]string, 0, len(kv.index))
+	for key, rec := range kv.index {
+		if rec.Mt != Cut {
+			keys = append(keys, key)
+		}
+	}
 	slices.Sort(keys)
 	return func(yield func(string) bool) {
 		for _, key := range keys {
@@ -729,12 +738,8 @@ func (kv *keyValues) Keys() iter.Seq[string] {
 }
 
 func (kv *keyValues) hasLocked(key string) bool {
-	for _, lr := range kv.log {
-		if lr.Id == key && lr.Mt != Cut {
-			return true
-		}
-	}
-	return false
+	rec, ok := kv.index[key]
+	return ok && rec.Mt != Cut
 }
 
 func (kv *keyValues) Has(key string) bool {
@@ -802,13 +807,7 @@ func (kv *keyValues) Verify(key string) error {
 		return err
 	}
 
-	var record *logRecord
-	for _, lr := range slices.Backward(kv.log) {
-		if lr.Id == key {
-			record = lr
-			break
-		}
-	}
+	record := kv.index[key]
 	if record == nil || record.Mt == Cut {
 		kv.mtx.Unlock()
 		return ErrKeyNotFound
@@ -977,10 +976,8 @@ func (kv *keyValues) LogModTime(key string) int64 {
 		return UnknownModTime
 	}
 	kv.reloadForRead()
-	for _, lr := range slices.Backward(kv.log) {
-		if lr.Id == key {
-			return lr.Ts
-		}
+	if rec, ok := kv.index[key]; ok {
+		return rec.Ts
 	}
 	return UnknownModTime
 }
