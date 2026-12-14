@@ -2,6 +2,7 @@ package kevlar
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/gob"
 	"errors"
@@ -135,29 +136,23 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 		}
 	}()
 
-	repaired := false
 	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
 		if !repair || !errors.Is(err, ErrLogCorrupt) {
-			slog.Error("kevlar: log load failed", "dir", dir, "err", err)
 			return nil, err
 		}
 		// quarantine the corrupt log for forensics before it is overwritten
 		if err = kv.quarantineLog(); err != nil {
-			slog.Error("kevlar: quarantine failed", "dir", dir, "err", err)
 			return nil, err
 		}
 		records, err := kv.rebuildLog()
 		if err != nil {
-			slog.Error("kevlar: rebuild failed", "dir", dir, "err", err)
 			return nil, err
 		}
 		if err = kv.writeLogRecords(records); err != nil {
-			slog.Error("kevlar: repair write failed", "dir", dir, "err", err)
 			return nil, err
 		}
 		kv.log = records
-		repaired = true
-		slog.Info("kevlar: repair",
+		slog.Debug("kevlar: repair",
 			"dir", dir,
 			"quarantined", corruptLogRecordsFilename,
 			"records", len(records),
@@ -167,19 +162,11 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 	}
 
 	if err = kv.reconcile(); err != nil {
-		slog.Error("kevlar: reconcile failed", "dir", dir, "err", err)
 		return nil, err
 	}
 
 	kv.releaseStoreLock()
 	ok = true
-	if !repaired {
-		slog.Info("kevlar: opened",
-			"dir", dir,
-			"ext", ext,
-			"records", len(kv.log),
-		)
-	}
 	return kv, nil
 }
 
@@ -223,6 +210,18 @@ func Repair(dir, ext string) (KeyValues, error) {
 
 func timeNow() int64 {
 	return time.Now().UTC().Unix()
+}
+
+// debugf logs msg with the elapsed time since start in milliseconds.
+// When debug logging is disabled, nothing runs beyond the level check.
+func debugf(start time.Time, msg string, keysAndValues ...any) {
+	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		return
+	}
+	args := make([]any, 0, len(keysAndValues)+2)
+	args = append(args, keysAndValues...)
+	args = append(args, "duration_ms", time.Since(start).Milliseconds())
+	slog.Debug(msg, args...)
 }
 
 func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
@@ -386,7 +385,7 @@ func (kv *keyValues) reconcile() error {
 		}
 	}
 	if len(deleted) > 0 {
-		slog.Info("kevlar: reconcile",
+		slog.Debug("kevlar: reconcile",
 			"dir", kv.dir,
 			"deleted", deleted,
 		)
@@ -774,13 +773,9 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 		if os.IsNotExist(err) {
 			return nil, ErrKeyNotFound
 		}
-		slog.Error("kevlar: value open failed", "dir", kv.dir, "key", key, "err", err)
 		return nil, err
 	}
-	slog.Debug("kevlar: get",
-		"key", key,
-		"duration_ms", time.Since(start).Milliseconds(),
-	)
+	debugf(start, "kevlar: get", "key", key)
 	return rc, nil
 }
 
@@ -802,7 +797,6 @@ func (kv *keyValues) Verify(key string) error {
 	}
 	if err := kv.loadLogRecords(); err != nil {
 		kv.mtx.Unlock()
-		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
 	}
 
@@ -821,24 +815,18 @@ func (kv *keyValues) Verify(key string) error {
 	rc, err := kv.root.Open(kv.valueFilename(key))
 	kv.mtx.Unlock()
 	if err != nil {
-		slog.Warn("kevlar: verify file missing", "dir", kv.dir, "key", key)
 		return ErrValueMismatch
 	}
 	defer rc.Close()
 
 	hash, err := sha256Bytes(rc)
 	if err != nil {
-		slog.Error("kevlar: verify hash failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 	if !slices.Equal(hash, record.Hash) {
-		slog.Warn("kevlar: verify mismatch", "dir", kv.dir, "key", key)
 		return ErrValueMismatch
 	}
-	slog.Debug("kevlar: verify ok",
-		"key", key,
-		"duration_ms", time.Since(start).Milliseconds(),
-	)
+	debugf(start, "kevlar: verify ok", "key", key)
 	return nil
 }
 
@@ -865,7 +853,6 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	defer kv.releaseStoreLock()
 	// reload the log so concurrent instances on the same dir don't clobber each other's records
 	if err := kv.loadLogRecords(); err != nil {
-		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
 	}
 
@@ -874,23 +861,19 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	newName := kv.valueFilename(key) + newExt
 	newFile, err := kv.createWriteOnlyFile(newName)
 	if err != nil {
-		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 	hash := sha256.New()
 	size, err := io.Copy(io.MultiWriter(newFile, hash), reader)
 	if err != nil {
 		newFile.Close()
-		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 	if err = newFile.Sync(); err != nil {
 		newFile.Close()
-		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 	if err = newFile.Close(); err != nil {
-		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
@@ -901,16 +884,11 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		// the payload matches the log hash and the value file is intact:
 		// discard the temp file and skip the write
 		kv.root.Remove(newName)
-		slog.Debug("kevlar: set skipped",
-			"key", key,
-			"deduped", true,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
+		debugf(start, "kevlar: set skipped", "key", key, "deduped", true)
 		return nil
 	}
 
 	if err = kv.moveIntoPlace(newName, kv.valueFilename(key)); err != nil {
-		slog.Error("kevlar: value write failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
@@ -921,16 +899,10 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		err = kv.createLogRecord(key, hashBytes)
 	}
 	if err != nil {
-		slog.Error("kevlar: log record failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
-	slog.Debug("kevlar: set",
-		"key", key,
-		"bytes", size,
-		"deduped", false,
-		"duration_ms", time.Since(start).Milliseconds(),
-	)
+	debugf(start, "kevlar: set", "key", key, "bytes", size, "deduped", false)
 	return nil
 }
 
@@ -952,7 +924,6 @@ func (kv *keyValues) Cut(key string) error {
 	defer kv.releaseStoreLock()
 	// reload the log so concurrent instances on the same dir don't clobber each other's records
 	if err := kv.loadLogRecords(); err != nil {
-		slog.Error("kevlar: log load failed", "dir", kv.dir, "err", err)
 		return err
 	}
 	if !kv.hasLocked(key) {
@@ -964,22 +935,17 @@ func (kv *keyValues) Cut(key string) error {
 	// reconcile pass removes.
 	// The old order left a live record with a missing file, which nothing could recover
 	if err := kv.cutLogRecord(key); err != nil {
-		slog.Error("kevlar: cut log failed", "dir", kv.dir, "key", key, "err", err)
 		return err
 	}
 
 	absValueFilename := kv.valueFilename(key)
 	if _, err := kv.root.Stat(absValueFilename); err == nil {
 		if err = kv.root.Remove(absValueFilename); err != nil {
-			slog.Error("kevlar: value remove failed", "dir", kv.dir, "key", key, "err", err)
 			return err
 		}
 	}
 
-	slog.Debug("kevlar: cut",
-		"key", key,
-		"duration_ms", time.Since(start).Milliseconds(),
-	)
+	debugf(start, "kevlar: cut", "key", key)
 	return nil
 }
 
@@ -1052,10 +1018,6 @@ func (kv *keyValues) Close() error {
 	err := kv.lockFile.Close()
 	if rerr := kv.root.Close(); err == nil {
 		err = errors.Join(rerr, err)
-	}
-	slog.Info("kevlar: closed", "dir", kv.dir)
-	if err != nil {
-		slog.Error("kevlar: close failed", "dir", kv.dir, "err", err)
 	}
 	return err
 }
