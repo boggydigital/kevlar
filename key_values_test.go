@@ -22,12 +22,12 @@ const (
 	testDir = "kevlar_test"
 )
 
-// mockKeyValues returns a keyValues with a preloaded in-memory log persisted to disk,
+// mockStore returns a Store with a preloaded in-memory log persisted to disk,
 // with no value files. The log contains:
 // > create "1" @ts1, create "2" @ts2, update "2" @ts3, create "3" @ts4, cut "1" @ts5
 // so the effective key set is {"2", "3"}. All Since/Len/FileModTime
 // expectations are expressed against these records
-func mockKeyValues(t *testing.T) *keyValues {
+func mockStore(t *testing.T) *Store {
 	dir := filepath.Join(t.TempDir(), testDir)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func mockKeyValues(t *testing.T) *keyValues {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lockFile.Close() })
-	kv := &keyValues{
+	st := &Store{
 		dir:      dir,
 		ext:      GobExt,
 		root:     root,
@@ -76,23 +76,21 @@ func mockKeyValues(t *testing.T) *keyValues {
 		},
 	}
 	// rebuild the index from the preloaded log
-	kv.setLog(kv.log)
+	st.setLog(st.log)
 	// write the log to disk so the read path reloads it like a real instance does
-	if err := kv.writeLogRecords(kv.log); err != nil {
+	if err := st.writeLogRecords(st.log); err != nil {
 		t.Fatal(err)
 	}
-	return kv
+	return st
 }
 
-// newKeyValues returns a New-produced KeyValues asserted to *keyValues for
-// tests that need access to the internal log
-func newKeyValues(t *testing.T, dir, ext string) *keyValues {
-	ikv, err := New(dir, ext)
+// newStore returns a New-produced Store for tests that need access to the
+// internal log
+func newStore(t *testing.T, dir, ext string) *Store {
+	store, err := New(dir, ext)
 	errNil(t, err)
-	kv, ok := ikv.(*keyValues)
-	equalValues(t, ok, true)
-	isNil(t, kv, false)
-	return kv
+	isNil(t, store, false)
+	return store
 }
 
 // The helpers below replace the testo assertions with stdlib-only equivalents.
@@ -152,12 +150,12 @@ func int64GreaterOrEqual(t *testing.T, got, want int64) {
 }
 
 func TestNew(t *testing.T) {
-	lkv, err := New(t.TempDir(), JsonExt)
-	isNil(t, lkv, false)
+	st, err := New(t.TempDir(), JsonExt)
+	isNil(t, st, false)
 	errNil(t, err)
 }
 
-func TestKeyValues_SetHasGetCut(t *testing.T) {
+func TestStore_SetHasGetCut(t *testing.T) {
 	tests := []struct {
 		name       string
 		set        []string
@@ -170,15 +168,15 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-			isNil(t, kv, false)
+			st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+			isNil(t, st, false)
 			errNil(t, err)
 
 			// Set, Has
 			for _, sk := range tt.set {
-				err = kv.Set(sk, strings.NewReader(sk))
+				err = st.Set(sk, strings.NewReader(sk))
 				errNil(t, err)
-				has, err := kv.Has(sk)
+				has, err := st.Has(sk)
 				errNil(t, err)
 				equalValues(t, has, true)
 			}
@@ -186,7 +184,7 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 			// Get: set keys are readable with their exact content,
 			// missing keys fail
 			for _, sk := range tt.set {
-				rc, err := kv.Get(sk)
+				rc, err := st.Get(sk)
 				errNil(t, err)
 				isNil(t, rc, false)
 				data, cerr := io.ReadAll(rc)
@@ -195,16 +193,16 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 				errNil(t, rc.Close())
 			}
 			for mk := range tt.expMissing {
-				rc, err := kv.Get(mk)
+				rc, err := st.Get(mk)
 				errNonNil(t, err)
 				isNil(t, rc, true)
 			}
 
 			// Cut removes keys: Has flips to false
 			for _, ck := range tt.set {
-				err = kv.Cut(ck)
+				err = st.Cut(ck)
 				errNil(t, err)
-				has, err := kv.Has(ck)
+				has, err := st.Has(ck)
 				errNil(t, err)
 				equalValues(t, has, false)
 			}
@@ -212,8 +210,8 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 	}
 }
 
-func TestKeyValues_Since(t *testing.T) {
-	// expectations assume the mockKeyValues log:
+func TestStore_Since(t *testing.T) {
+	// expectations assume the mockStore log:
 	// create "1" @1, create "2" @2, update "2" @3, create "3" @4, cut "1" @5
 	// empty mts means all records
 	tests := []struct {
@@ -264,12 +262,12 @@ func TestKeyValues_Since(t *testing.T) {
 		{6, []MutationType{Create, Update, Cut}, map[string]MutationType{}},
 	}
 
-	kv := mockKeyValues(t)
+	st := mockStore(t)
 
 	for ii, tt := range tests {
 		t.Run(strconv.Itoa(ii), func(t *testing.T) {
 
-			res, err := kv.Since(tt.since, tt.mts...)
+			res, err := st.Since(tt.since, tt.mts...)
 			errNil(t, err)
 			isNil(t, res, false)
 
@@ -286,100 +284,100 @@ func TestKeyValues_Since(t *testing.T) {
 	}
 }
 
-func TestKeyValues_LogModTime(t *testing.T) {
+func TestStore_LogModTime(t *testing.T) {
 	start := timeNow()
 
-	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	isNil(t, kv, false)
+	st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
-	errNil(t, kv.Set("test", strings.NewReader("test")))
+	errNil(t, st.Set("test", strings.NewReader("test")))
 
 	// unknown keys report UnknownModTime
-	cmt, err := kv.LogModTime("1")
+	cmt, err := st.LogModTime("1")
 	errNil(t, err)
 	int64Equal(t, cmt, UnknownModTime)
 
 	// known key reports a log timestamp not older than the Set above
-	cmt, err = kv.LogModTime("test")
+	cmt, err = st.LogModTime("test")
 	errNil(t, err)
 	int64GreaterOrEqual(t, cmt, start)
 }
 
-func TestKeyValues_Len(t *testing.T) {
-	kv := mockKeyValues(t)
-	isNil(t, kv, false)
-	n, err := kv.Len()
+func TestStore_Len(t *testing.T) {
+	st := mockStore(t)
+	isNil(t, st, false)
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 2) // create 1; create 2; update 2; create 3; cut 1 = [2,3]
 }
 
-func TestKeyValues_FileModTime(t *testing.T) {
+func TestStore_FileModTime(t *testing.T) {
 	start := timeNow()
-	kv := mockKeyValues(t)
+	st := mockStore(t)
 	// re-persist the mock log without adding a record (also exercises the
 	// writeLogRecord(nil) path); Set below then performs an Update for the
 	// preloaded key "1"
-	errNil(t, kv.writeLogRecord(nil))
+	errNil(t, st.writeLogRecord(nil))
 
-	errNil(t, kv.Set("1", strings.NewReader("one")))
+	errNil(t, st.Set("1", strings.NewReader("one")))
 
-	mt, err := kv.FileModTime("1")
+	mt, err := st.FileModTime("1")
 	errNil(t, err)
 	int64GreaterOrEqual(t, mt, start)
 
-	errNil(t, kv.Cut("1"))
+	errNil(t, st.Cut("1"))
 
 	// cut keys have no value file: UnknownModTime
-	mt, err = kv.FileModTime("1")
+	mt, err = st.FileModTime("1")
 	errNil(t, err)
 	int64Equal(t, mt, UnknownModTime)
 }
 
-func TestKeyValues_SetDedup(t *testing.T) {
+func TestStore_SetDedup(t *testing.T) {
 	// setting the same content does not rewrite the value and does not
 	// produce new log records
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
-	errNil(t, kv.Set("1", strings.NewReader("1")))
-	equalValues(t, len(kv.log), 1) // Create record
+	errNil(t, st.Set("1", strings.NewReader("1")))
+	equalValues(t, len(st.log), 1) // Create record
 
-	errNil(t, kv.Set("1", strings.NewReader("1")))
-	equalValues(t, len(kv.log), 1) // same content - no new records
+	errNil(t, st.Set("1", strings.NewReader("1")))
+	equalValues(t, len(st.log), 1) // same content - no new records
 }
 
-func TestKeyValues_UpdateCompactsLog(t *testing.T) {
+func TestStore_UpdateCompactsLog(t *testing.T) {
 	// a changed-content Set appends an Update record that replaces the
 	// previous Update record instead of growing the log
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
-	errNil(t, kv.Set("1", strings.NewReader("1")))
-	equalValues(t, len(kv.log), 1) // Create record
+	errNil(t, st.Set("1", strings.NewReader("1")))
+	equalValues(t, len(st.log), 1) // Create record
 
-	errNil(t, kv.Set("1", strings.NewReader("2")))
-	equalValues(t, len(kv.log), 2) // Update record
+	errNil(t, st.Set("1", strings.NewReader("2")))
+	equalValues(t, len(st.log), 2) // Update record
 
-	errNil(t, kv.Set("1", strings.NewReader("3")))
-	equalValues(t, len(kv.log), 2) // new Update replaces the old one
+	errNil(t, st.Set("1", strings.NewReader("3")))
+	equalValues(t, len(st.log), 2) // new Update replaces the old one
 }
 
-func TestKeyValues_CutCompactsLog(t *testing.T) {
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+func TestStore_CutCompactsLog(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
 	// build up: Create + Update for key "1"
-	errNil(t, kv.Set("1", strings.NewReader("1")))
-	errNil(t, kv.Set("1", strings.NewReader("2")))
-	equalValues(t, len(kv.log), 2)
+	errNil(t, st.Set("1", strings.NewReader("1")))
+	errNil(t, st.Set("1", strings.NewReader("2")))
+	equalValues(t, len(st.log), 2)
 
 	// Cut removes all records for the key and leaves a single Cut record
-	errNil(t, kv.Cut("1"))
-	equalValues(t, len(kv.log), 1)
+	errNil(t, st.Cut("1"))
+	equalValues(t, len(st.log), 1)
 }
 
-func TestKeyValues_GoroutineSafe(t *testing.T) {
-	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+func TestStore_GoroutineSafe(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 
-	isNil(t, kv, false)
+	isNil(t, st, false)
 	errNil(t, err)
 
 	// each goroutine operates on a disjoint set of keys; concurrent
@@ -388,60 +386,60 @@ func TestKeyValues_GoroutineSafe(t *testing.T) {
 	vals := 10
 
 	// first: concurrently set values in groups
-	// in the end keyValues should contain all values
+	// in the end the store should contain all values
 
 	var wg sync.WaitGroup
 	for _, pfx := range pfxs {
 		wg.Add(1)
-		go func(kv KeyValues, p string) {
+		go func(st *Store, p string) {
 			defer wg.Done()
 			for ii := 0; ii < vals; ii++ {
 				aa := strconv.FormatInt(int64(ii), 10)
-				err := kv.Set(p+aa, strings.NewReader(aa))
+				err := st.Set(p+aa, strings.NewReader(aa))
 				errNil(t, err)
 			}
-		}(kv, pfx)
+		}(st, pfx)
 	}
 	wg.Wait()
 
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, len(pfxs)*vals)
 
 	for _, pfx := range pfxs {
 		wg.Add(1)
-		go func(kv KeyValues, p string) {
+		go func(st *Store, p string) {
 			defer wg.Done()
 			for ii := 0; ii < vals; ii++ {
 				aa := strconv.FormatInt(int64(ii), 10)
-				err := kv.Cut(p + aa)
+				err := st.Cut(p + aa)
 				errNil(t, err)
 			}
-		}(kv, pfx)
+		}(st, pfx)
 	}
 	wg.Wait()
 
-	n, err = kv.Len()
+	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 0)
 }
 
-func TestKeyValues_SetEmptyValue(t *testing.T) {
+func TestStore_SetEmptyValue(t *testing.T) {
 
-	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 
-	isNil(t, kv, false)
+	isNil(t, st, false)
 	errNil(t, err)
 
 	// an empty reader produces an empty value file; the key still exists
-	err = kv.Set("1", new(bytes.Buffer))
+	err = st.Set("1", new(bytes.Buffer))
 	errNil(t, err)
 
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 
-	rc, err := kv.Get("1")
+	rc, err := st.Get("1")
 	errNil(t, err)
 	isNil(t, rc, false)
 	data, err := io.ReadAll(rc)
@@ -450,11 +448,11 @@ func TestKeyValues_SetEmptyValue(t *testing.T) {
 	errNil(t, rc.Close())
 }
 
-func TestKeyValues_LargeValueRoundTrip(t *testing.T) {
+func TestStore_LargeValueRoundTrip(t *testing.T) {
 	// A large binary payload round-trips through the atomic write, the hash
 	// dedup and the read path. Note: Set buffers the whole payload in memory,
 	// so this test stays in the tens-of-megabytes range.
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
 	payload := make([]byte, 10<<20) // 10 MB
 	if _, err := rand.Read(payload); err != nil {
@@ -462,13 +460,13 @@ func TestKeyValues_LargeValueRoundTrip(t *testing.T) {
 	}
 
 	// Set, then dedup: the same content does not produce new log records
-	errNil(t, kv.Set("big", bytes.NewReader(payload)))
-	equalValues(t, len(kv.log), 1)
-	errNil(t, kv.Set("big", bytes.NewReader(payload)))
-	equalValues(t, len(kv.log), 1)
+	errNil(t, st.Set("big", bytes.NewReader(payload)))
+	equalValues(t, len(st.log), 1)
+	errNil(t, st.Set("big", bytes.NewReader(payload)))
+	equalValues(t, len(st.log), 1)
 
 	// Get returns the exact bytes
-	rc, err := kv.Get("big")
+	rc, err := st.Get("big")
 	errNil(t, err)
 	data, err := io.ReadAll(rc)
 	errNil(t, err)
@@ -476,52 +474,52 @@ func TestKeyValues_LargeValueRoundTrip(t *testing.T) {
 	equalValues(t, string(data), string(payload))
 
 	// Verify passes on the large payload
-	errNil(t, kv.Verify("big"))
+	errNil(t, st.Verify("big"))
 
 	// no temp files left behind
-	entries, err := os.ReadDir(kv.dir)
+	entries, err := os.ReadDir(st.dir)
 	errNil(t, err)
 	for _, e := range entries {
 		equalValues(t, strings.HasSuffix(e.Name(), newExt), false)
 	}
 }
 
-func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
+func TestStore_UnsafeKey_LogIntact(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
 	// "a b" is not a [A-Za-z0-9_-] key, so it is refused before any write.
-	err = kv.Set("a b", strings.NewReader("reserved"))
+	err = st.Set("a b", strings.NewReader("reserved"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 0)
-	has, err := kv.Has("a b")
+	has, err := st.Has("a b")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 	equalValues(t, has, false)
 
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	n, err = kv.Len()
+	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 
 	// refused Set leaves the log intact: reopen and read back
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	isNil(t, kv2, false)
-	n, err = kv2.Len()
+	isNil(t, st2, false)
+	n, err = st2.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err = kv2.Has("regular")
+	has, err = st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
-	rc, err := kv2.Get("regular")
+	rc, err := st2.Get("regular")
 	errNil(t, err)
 	isNil(t, rc, false)
 	data, err := io.ReadAll(rc)
@@ -530,83 +528,83 @@ func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
 	errNil(t, rc.Close())
 }
 
-func TestKeyValues_UnsafeKey_GetCut(t *testing.T) {
+func TestStore_UnsafeKey_GetCut(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
 
 	// without the guard Get would hand out a value file named "a b.gob"
-	rc, err := kv.Get("a b")
+	rc, err := st.Get("a b")
 	errNonNil(t, err)
 	isNil(t, rc, true)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	// without the guard Cut would remove the value file named "a b.gob"
-	err = kv.Cut("a b")
+	err = st.Cut("a b")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 	// log file was not touched: reopen and find the regular key
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	isNil(t, kv2, false)
-	n, err := kv2.Len()
+	isNil(t, st2, false)
+	n, err := st2.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err := kv2.Has("regular")
+	has, err := st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_EmptyKey(t *testing.T) {
+func TestStore_EmptyKey(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
 	// previously an empty key would produce a hidden value file named ".gob"
-	err = kv.Set("", strings.NewReader("empty"))
+	err = st.Set("", strings.NewReader("empty"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
 
-	rc, err := kv.Get("")
+	rc, err := st.Get("")
 	errNonNil(t, err)
 	isNil(t, rc, true)
 	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
 
-	err = kv.Cut("")
+	err = st.Cut("")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
 
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 0)
-	has, err := kv.Has("")
+	has, err := st.Has("")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
 	equalValues(t, has, false)
 
 	// refused attempts leave the log untouched: regular keys still work
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	n, err = kv.Len()
+	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	isNil(t, kv2, false)
-	n, err = kv2.Len()
+	isNil(t, st2, false)
+	n, err = st2.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err = kv2.Has("regular")
+	has, err = st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_UnsafeKey_Set(t *testing.T) {
+func TestStore_UnsafeKey_Set(t *testing.T) {
 
 	// keys must be [A-Za-z0-9_-]: anything else is refused before any write.
 	// The strict check excludes the NTFS reserved names ($Mft etc.) by construction - they contain
@@ -615,86 +613,86 @@ func TestKeyValues_UnsafeKey_Set(t *testing.T) {
 
 	for _, key := range unsafeKeys {
 		t.Run(key, func(t *testing.T) {
-			kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+			st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
 			errNil(t, err)
 
-			err = kv.Set(key, strings.NewReader("one"))
+			err = st.Set(key, strings.NewReader("one"))
 			errNonNil(t, err)
 			equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 			// refused Set leaves the log untouched
-			n, err := kv.Len()
+			n, err := st.Len()
 			errNil(t, err)
 			equalValues(t, n, 0)
-			has, err := kv.Has(key)
+			has, err := st.Has(key)
 			errNonNil(t, err)
 			equalValues(t, has, false)
 		})
 	}
 }
 
-func TestKeyValues_ReservedKey(t *testing.T) {
+func TestStore_ReservedKey(t *testing.T) {
 	// "_log" is a valid key by construction, but its filename would collide
 	// with the log, so it is refused with ErrKeyReserved
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
-	err = kv.Set("_log", strings.NewReader("sneaky"))
+	err = st.Set("_log", strings.NewReader("sneaky"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyReserved), true)
 
-	rc, err := kv.Get("_log")
+	rc, err := st.Get("_log")
 	errNonNil(t, err)
 	isNil(t, rc, true)
 	equalValues(t, errors.Is(err, ErrKeyReserved), true)
 
-	err = kv.Cut("_log")
+	err = st.Cut("_log")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyReserved), true)
 
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 0)
-	has, err := kv.Has("_log")
+	has, err := st.Has("_log")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyReserved), true)
 	equalValues(t, has, false)
 
 	// refused attempts leave the log intact: regular keys still work
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	n, err = kv.Len()
+	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	isNil(t, kv2, false)
-	n, err = kv2.Len()
+	isNil(t, st2, false)
+	n, err = st2.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err = kv2.Has("regular")
+	has, err = st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_YouTubeKey(t *testing.T) {
+func TestStore_YouTubeKey(t *testing.T) {
 	// hyphenated and YouTube-video-id-like keys round-trip: hyphens,
 	// underscores and uppercase are all allowed
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
 	keys := []string{"video-title", "playlist-download-policy", "dQw4w9WgXcQ", "yt-dlp-latest-downloaded-version"}
 	for _, key := range keys {
-		err = kv.Set(key, strings.NewReader("content-"+key))
+		err = st.Set(key, strings.NewReader("content-"+key))
 		errNil(t, err)
-		has, err := kv.Has(key)
+		has, err := st.Has(key)
 		errNil(t, err)
 		equalValues(t, has, true)
 
-		rc, err := kv.Get(key)
+		rc, err := st.Get(key)
 		errNil(t, err)
 		data, err := io.ReadAll(rc)
 		errNil(t, err)
@@ -703,24 +701,22 @@ func TestKeyValues_YouTubeKey(t *testing.T) {
 	}
 
 	// reopen and read back
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	n, err := kv2.Len()
+	n, err := st2.Len()
 	errNil(t, err)
 	equalValues(t, n, len(keys))
 	for _, key := range keys {
-		has, err := kv2.Has(key)
+		has, err := st2.Has(key)
 		errNil(t, err)
 		equalValues(t, has, true)
 	}
 }
 
-func TestKeyValues_ConcurrentSameKey(t *testing.T) {
-	kv, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
-	isNil(t, kv, false)
+func TestStore_ConcurrentSameKey(t *testing.T) {
+	st, err := New(filepath.Join(t.TempDir(), testDir), GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
-	ikv, ok := kv.(*keyValues)
-	equalValues(t, ok, true)
 
 	// 8 goroutines write distinct contents to the same key; every Set must
 	// serialize, so the log ends with exactly one Create and one compacted
@@ -733,98 +729,98 @@ func TestKeyValues_ConcurrentSameKey(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < iterations; j++ {
-				err := kv.Set("key", strings.NewReader(strconv.Itoa(i*iterations+j)))
+				err := st.Set("key", strings.NewReader(strconv.Itoa(i*iterations+j)))
 				errNil(t, err)
 			}
 		}(i)
 	}
 	wg.Wait()
 
-	equalValues(t, len(ikv.log), 2)
+	equalValues(t, len(st.log), 2)
 
 	// re-setting the content found on disk must be a no-op: the log hash
 	// must match the file on disk, otherwise dedup would serve stale data
-	rc, err := kv.Get("key")
+	rc, err := st.Get("key")
 	errNil(t, err)
 	data, err := io.ReadAll(rc)
 	errNil(t, err)
 	errNil(t, rc.Close())
 
-	n := len(ikv.log)
-	err = kv.Set("key", strings.NewReader(string(data)))
+	n := len(st.log)
+	err = st.Set("key", strings.NewReader(string(data)))
 	errNil(t, err)
-	equalValues(t, len(ikv.log), n)
+	equalValues(t, len(st.log), n)
 }
 
-func TestKeyValues_TwoInstancesSameDir(t *testing.T) {
+func TestStore_TwoInstancesSameDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 
 	// two instances on the same dir must serialize their mutations instead
 	// of clobbering each other's in-memory logs
-	kv1, err := New(dir, GobExt)
-	isNil(t, kv1, false)
+	st1, err := New(dir, GobExt)
+	isNil(t, st1, false)
 	errNil(t, err)
-	kv2, err := New(dir, GobExt)
-	isNil(t, kv2, false)
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, false)
 	errNil(t, err)
 
-	err = kv1.Set("x", strings.NewReader("from kv1"))
+	err = st1.Set("x", strings.NewReader("from st1"))
 	errNil(t, err)
-	err = kv2.Set("y", strings.NewReader("from kv2"))
+	err = st2.Set("y", strings.NewReader("from st2"))
 	errNil(t, err)
 
 	// a fresh reader sees both keys
-	kv3, err := New(dir, GobExt)
-	isNil(t, kv3, false)
+	st3, err := New(dir, GobExt)
+	isNil(t, st3, false)
 	errNil(t, err)
-	n, err := kv3.Len()
+	n, err := st3.Len()
 	errNil(t, err)
 	equalValues(t, n, 2)
-	has, err := kv3.Has("x")
+	has, err := st3.Has("x")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv3.Has("y")
+	has, err = st3.Has("y")
 	errNil(t, err)
 	equalValues(t, has, true)
 
 	// both instances can keep writing their own keys in any order
-	err = kv1.Set("z", strings.NewReader("from kv1 again"))
+	err = st1.Set("z", strings.NewReader("from st1 again"))
 	errNil(t, err)
-	err = kv2.Set("w", strings.NewReader("from kv2 again"))
+	err = st2.Set("w", strings.NewReader("from st2 again"))
 	errNil(t, err)
 
-	kv4, err := New(dir, GobExt)
-	isNil(t, kv4, false)
+	st4, err := New(dir, GobExt)
+	isNil(t, st4, false)
 	errNil(t, err)
-	n, err = kv4.Len()
+	n, err = st4.Len()
 	errNil(t, err)
 	equalValues(t, n, 4)
-	has, err = kv4.Has("x")
+	has, err = st4.Has("x")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv4.Has("y")
+	has, err = st4.Has("y")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv4.Has("z")
+	has, err = st4.Has("z")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv4.Has("w")
+	has, err = st4.Has("w")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_StartupReconcile(t *testing.T) {
+func TestStore_StartupReconcile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 
 	// a crashed Set leaves an orphan value file (no log record); a crashed
 	// write leaves a ".new" temp file; the store owns the directory, so
 	// ext-suffixed files with no alive record are deleted, while files that
 	// don't look like store files are left alone
-	kv, err := New(dir, GobExt)
-	isNil(t, kv, false)
+	st, err := New(dir, GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
 
 	// simulate a crashed Set: value file with no log record
@@ -840,8 +836,8 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, "user.new"), []byte("data"), 0644)
 	errNil(t, err)
 
-	kv2, err := New(dir, GobExt)
-	isNil(t, kv2, false)
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, false)
 	errNil(t, err)
 
 	// orphan and temp files are gone; the regular key and user data survive
@@ -855,164 +851,164 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	errNil(t, err)
 	_, err = os.Stat(filepath.Join(dir, "user.new"))
 	errNil(t, err)
-	has, err := kv2.Has("regular")
+	has, err := st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_Verify(t *testing.T) {
+func TestStore_Verify(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
-	isNil(t, kv, false)
+	st, err := New(dir, GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
-	err = kv.Set("k", strings.NewReader("v"))
+	err = st.Set("k", strings.NewReader("v"))
 	errNil(t, err)
 
 	// happy path: file hash matches the log record
-	err = kv.Verify("k")
+	err = st.Verify("k")
 	errNil(t, err)
 
 	// tamper with the file: hash no longer matches the log
 	err = os.WriteFile(filepath.Join(dir, "k.gob"), []byte("tampered"), 0644)
 	errNil(t, err)
-	err = kv.Verify("k")
+	err = st.Verify("k")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrValueMismatch), true)
 
 	// missing key
-	err = kv.Verify("absent")
+	err = st.Verify("absent")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyNotFound), true)
 
 	// cut key
-	err = kv.Cut("k")
+	err = st.Cut("k")
 	errNil(t, err)
-	err = kv.Verify("k")
+	err = st.Verify("k")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyNotFound), true)
 }
 
-func TestKeyValues_NilReader(t *testing.T) {
+func TestStore_NilReader(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
-	isNil(t, kv, false)
+	st, err := New(dir, GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
 	// a nil reader is a programmer error: return an error, not a panic
-	err = kv.Set("k", nil)
+	err = st.Set("k", nil)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrNilReader), true)
 
 	// refused attempts leave the log untouched: regular keys still work
-	err = kv.Set("regular", strings.NewReader("regular"))
+	err = st.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 }
 
-func TestKeyValues_GetNotFound(t *testing.T) {
+func TestStore_GetNotFound(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
-	isNil(t, kv, false)
+	st, err := New(dir, GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
 	// missing key: ErrKeyNotFound, not a raw os error
-	rc, err := kv.Get("absent")
+	rc, err := st.Get("absent")
 	isNil(t, rc, true)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyNotFound), true)
 
 	// missing after cut: same
-	err = kv.Set("k", strings.NewReader("v"))
+	err = st.Set("k", strings.NewReader("v"))
 	errNil(t, err)
-	err = kv.Cut("k")
+	err = st.Cut("k")
 	errNil(t, err)
-	rc, err = kv.Get("k")
+	rc, err = st.Get("k")
 	isNil(t, rc, true)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyNotFound), true)
 }
 
-func TestKeyValues_Close(t *testing.T) {
+func TestStore_Close(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
-	isNil(t, kv, false)
+	st, err := New(dir, GobExt)
+	isNil(t, st, false)
 	errNil(t, err)
 
-	err = kv.Set("k", strings.NewReader("v"))
+	err = st.Set("k", strings.NewReader("v"))
 	errNil(t, err)
 
 	// Close releases the store's fds and is idempotent
-	err = kv.Close()
+	err = st.Close()
 	errNil(t, err)
-	err = kv.Close()
+	err = st.Close()
 	errNil(t, err)
 
 	// file-backed operations after Close return ErrClosed
-	rc, err := kv.Get("k")
+	rc, err := st.Get("k")
 	isNil(t, rc, true)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
-	err = kv.Set("x", strings.NewReader("x"))
+	err = st.Set("x", strings.NewReader("x"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
-	err = kv.Cut("k")
+	err = st.Cut("k")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
-	err = kv.Verify("k")
+	err = st.Verify("k")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
-	_, err = kv.FileModTime("k")
+	_, err = st.FileModTime("k")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
 	// in-memory reads still work
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err := kv.Has("k")
+	has, err := st.Has("k")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-func TestKeyValues_KeyTooLong(t *testing.T) {
+func TestStore_KeyTooLong(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
 	// 128 chars is the limit: exactly 128 is accepted, 129 is refused
 	longKey := strings.Repeat("a", 128)
-	err = kv.Set(longKey, strings.NewReader("ok"))
+	err = st.Set(longKey, strings.NewReader("ok"))
 	errNil(t, err)
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 
 	tooLong := strings.Repeat("a", 129)
-	err = kv.Set(tooLong, strings.NewReader("too long"))
+	err = st.Set(tooLong, strings.NewReader("too long"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyTooLong), true)
-	n, err = kv.Len()
+	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
 }
 
-func TestKeyValues_EmptyLogRepair(t *testing.T) {
+func TestStore_EmptyLogRepair(t *testing.T) {
 	// a zero-length log is never a valid state (a successful write always
 	// produces a non-empty stream) - it is treated as corrupt and rebuilt
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
-	err = kv.Set("a", strings.NewReader("aaa"))
+	err = st.Set("a", strings.NewReader("aaa"))
 	errNil(t, err)
-	err = kv.Close()
+	err = st.Close()
 	errNil(t, err)
 
 	// wipe the log to zero bytes (torn write)
@@ -1020,36 +1016,36 @@ func TestKeyValues_EmptyLogRepair(t *testing.T) {
 	errNil(t, err)
 
 	// New fails loudly with ErrLogCorrupt
-	kv2, err := New(dir, GobExt)
-	isNil(t, kv2, true)
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrLogCorrupt), true)
 
 	// Repair rebuilds the log from the value files
-	kv3, err := Repair(dir, GobExt)
-	isNil(t, kv3, false)
+	st3, err := Repair(dir, GobExt)
+	isNil(t, st3, false)
 	errNil(t, err)
-	n, err := kv3.Len()
+	n, err := st3.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	err = kv3.Verify("a")
+	err = st3.Verify("a")
 	errNil(t, err)
-	err = kv3.Close()
+	err = st3.Close()
 	errNil(t, err)
 }
 
-func TestKeyValues_Repair(t *testing.T) {
+func TestStore_Repair(t *testing.T) {
 	// a corrupt log is detected as ErrLogCorrupt by New; Repair quarantines
 	// it and rebuilds the log from the value files
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
-	err = kv.Set("a", strings.NewReader("aaa"))
+	err = st.Set("a", strings.NewReader("aaa"))
 	errNil(t, err)
-	err = kv.Set("b", strings.NewReader("bbb"))
+	err = st.Set("b", strings.NewReader("bbb"))
 	errNil(t, err)
-	err = kv.Close()
+	err = st.Close()
 	errNil(t, err)
 
 	// corrupt the log (torn write: truncated mid-stream)
@@ -1059,65 +1055,65 @@ func TestKeyValues_Repair(t *testing.T) {
 	errNil(t, err)
 
 	// New fails loudly with ErrLogCorrupt
-	kv2, err := New(dir, GobExt)
-	isNil(t, kv2, true)
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrLogCorrupt), true)
 
 	// Repair quarantines the corrupt log and rebuilds from the value files
-	kv3, err := Repair(dir, GobExt)
-	isNil(t, kv3, false)
+	st3, err := Repair(dir, GobExt)
+	isNil(t, st3, false)
 	errNil(t, err)
-	n, err := kv3.Len()
+	n, err := st3.Len()
 	errNil(t, err)
 	equalValues(t, n, 2)
-	has, err := kv3.Has("a")
+	has, err := st3.Has("a")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv3.Has("b")
+	has, err = st3.Has("b")
 	errNil(t, err)
 	equalValues(t, has, true)
 	// hashes are rebuilt from content, so Verify passes
-	err = kv3.Verify("a")
+	err = st3.Verify("a")
 	errNil(t, err)
-	err = kv3.Verify("b")
+	err = st3.Verify("b")
 	errNil(t, err)
 	// the corrupt log is quarantined, not silently destroyed
 	_, err = os.Stat(filepath.Join(dir, corruptLogRecordsFilename))
 	errNil(t, err)
-	err = kv3.Close()
+	err = st3.Close()
 	errNil(t, err)
 
 	// after repair the store reopens cleanly
-	kv4, err := New(dir, GobExt)
+	st4, err := New(dir, GobExt)
 	errNil(t, err)
-	n, err = kv4.Len()
+	n, err = st4.Len()
 	errNil(t, err)
 	equalValues(t, n, 2)
-	err = kv4.Close()
+	err = st4.Close()
 	errNil(t, err)
 }
 
-func TestKeyValues_KeyCaseSensitive(t *testing.T) {
+func TestStore_KeyCaseSensitive(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv, err := New(dir, GobExt)
+	st, err := New(dir, GobExt)
 	errNil(t, err)
 
 	// keys are case-sensitive (YouTube video IDs are case-sensitive):
 	// "ABC" and "abc" are different keys
-	err = kv.Set("ABC", strings.NewReader("one"))
+	err = st.Set("ABC", strings.NewReader("one"))
 	errNil(t, err)
-	n, err := kv.Len()
+	n, err := st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
-	has, err := kv.Has("ABC")
+	has, err := st.Has("ABC")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv.Has("abc")
+	has, err = st.Has("abc")
 	errNil(t, err)
 	equalValues(t, has, false)
 
-	rc, err := kv.Get("ABC")
+	rc, err := st.Get("ABC")
 	errNil(t, err)
 	data, err := io.ReadAll(rc)
 	errNil(t, err)
@@ -1125,12 +1121,12 @@ func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 	errNil(t, rc.Close())
 
 	// the stored key is the exact form: reopen and read back
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	has, err = kv2.Has("ABC")
+	has, err = st2.Has("ABC")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv2.Has("abc")
+	has, err = st2.Has("abc")
 	errNil(t, err)
 	equalValues(t, has, false)
 }
@@ -1142,85 +1138,85 @@ func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 // (item 1) passes already.
 // ---------------------------------------------------------------------------
 
-// TestKeyValues_StaleTempFileDifferentLength — plan item 1 (O_TRUNC)
+// TestStore_StaleTempFileDifferentLength — plan item 1 (O_TRUNC)
 // Regression test: a crashed write leaves a .new temp file behind; a later
 // Set of a shorter value must truncate it, not leave trailing bytes behind
 // the new content. Passes already (O_TRUNC fix applied).
-func TestKeyValues_StaleTempFileDifferentLength(t *testing.T) {
+func TestStore_StaleTempFileDifferentLength(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
 	// plant a stale temp file longer than the value we will write
 	err := os.WriteFile(filepath.Join(dir, "key.gob.new"), []byte(strings.Repeat("x", 4096)), 0644)
 	errNil(t, err)
 
-	err = kv.Set("key", strings.NewReader("short"))
+	err = st.Set("key", strings.NewReader("short"))
 	errNil(t, err)
 
 	// the value file must contain exactly the new content
 	data, err := os.ReadFile(filepath.Join(dir, "key.gob"))
 	errNil(t, err)
 	equalValues(t, string(data), "short")
-	err = kv.Verify("key")
+	err = st.Verify("key")
 	errNil(t, err)
 }
 
-// TestKeyValues_LogIdentityInode — plan item 2
+// TestStore_LogIdentityInode — plan item 2
 // An instance that cached the log must not serve a stale log after another
 // instance rewrites it to the same size inside the mtime tick.
-func TestKeyValues_LogIdentityInode(t *testing.T) {
+func TestStore_LogIdentityInode(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv1 := newKeyValues(t, dir, GobExt)
+	st1 := newStore(t, dir, GobExt)
 
 	// same-size content: the log is rewritten with the same size
-	err := kv1.Set("key", strings.NewReader("aaa"))
+	err := st1.Set("key", strings.NewReader("aaa"))
 	errNil(t, err)
-	err = kv1.Set("key", strings.NewReader("bbb"))
+	err = st1.Set("key", strings.NewReader("bbb"))
 	errNil(t, err)
 
 	// a second instance caches the log
-	kv2 := newKeyValues(t, dir, GobExt)
-	has, err := kv2.Has("key")
+	st2 := newStore(t, dir, GobExt)
+	has, err := st2.Has("key")
 	errNil(t, err)
 	equalValues(t, has, true)
 
 	// instance 1 rewrites the log again with the same size
-	err = kv1.Set("key", strings.NewReader("ccc"))
+	err = st1.Set("key", strings.NewReader("ccc"))
 	errNil(t, err)
 
-	// roll the log mtime back to kv2's cached value so the size+mtime cache
+	// roll the log mtime back to st2's cached value so the size+mtime cache
 	// check cannot tell the rewrite from the cached log
 	logPath := filepath.Join(dir, logRecordsFilename)
-	err = os.Chtimes(logPath, kv2.logMtime, kv2.logMtime)
+	err = os.Chtimes(logPath, st2.logMtime, st2.logMtime)
 	errNil(t, err)
 
 	// instance 2 must reload, not serve its stale cached log
-	err = kv2.Set("other", strings.NewReader("zzz"))
+	err = st2.Set("other", strings.NewReader("zzz"))
 	errNil(t, err)
 
 	// a fresh instance must see the correct hash for "key"
-	kv3 := newKeyValues(t, dir, GobExt)
-	has, err = kv3.Has("key")
+	st3 := newStore(t, dir, GobExt)
+	has, err = st3.Has("key")
 	errNil(t, err)
 	equalValues(t, has, true)
-	has, err = kv3.Has("other")
+	has, err = st3.Has("other")
 	errNil(t, err)
 	equalValues(t, has, true)
-	err = kv3.Verify("key")
+	err = st3.Verify("key")
 	errNil(t, err)
 }
 
-// TestKeyValues_ReconcileConfinedToRoot — plan item 3
+// TestStore_ReconcileConfinedToRoot — plan item 3
 // reconcile must confine deletion to the root handle: a directory swapped
 // via symlink between open and use must not be acted on.
-func TestKeyValues_ReconcileConfinedToRoot(t *testing.T) {
+func TestStore_ReconcileConfinedToRoot(t *testing.T) {
 	realDir := filepath.Join(t.TempDir(), "real")
 	err := os.MkdirAll(realDir, 0755)
 	errNil(t, err)
 	dir := filepath.Join(t.TempDir(), "link")
 	err = os.Symlink(realDir, dir)
 	errNil(t, err)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
 	// plant an orphan (no alive record) in the real store
 	orphan := filepath.Join(realDir, "orphan.gob")
@@ -1243,7 +1239,7 @@ func TestKeyValues_ReconcileConfinedToRoot(t *testing.T) {
 
 	// reconcile must run against the root handle, not the path: the decoy's
 	// file must not be acted on
-	err = kv.reconcile()
+	err = st.reconcile()
 
 	// the real store's orphan is deleted; the decoy is untouched
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
@@ -1259,38 +1255,38 @@ func TestKeyValues_ReconcileConfinedToRoot(t *testing.T) {
 	}
 }
 
-// TestKeyValues_ExtValidation — plan item 4
+// TestStore_ExtValidation — plan item 4
 // Empty, dotless, separator-containing or internal-name extensions are
 // rejected by New and Repair; a valid extension is accepted.
-func TestKeyValues_ExtValidation(t *testing.T) {
+func TestStore_ExtValidation(t *testing.T) {
 	badExts := []string{"", "gob", ".gob/x", ".new", ".lock", ".corrupt"}
 	for _, ext := range badExts {
 		t.Run("new "+strconv.Quote(ext), func(t *testing.T) {
-			kv, err := New(filepath.Join(t.TempDir(), testDir), ext)
+			st, err := New(filepath.Join(t.TempDir(), testDir), ext)
 			errNonNil(t, err)
-			isNil(t, kv, true)
+			isNil(t, st, true)
 		})
 		t.Run("repair "+strconv.Quote(ext), func(t *testing.T) {
-			kv, err := Repair(filepath.Join(t.TempDir(), testDir), ext)
+			st, err := Repair(filepath.Join(t.TempDir(), testDir), ext)
 			errNonNil(t, err)
-			isNil(t, kv, true)
+			isNil(t, st, true)
 		})
 	}
 	t.Run(".gob", func(t *testing.T) {
-		kv, err := New(filepath.Join(t.TempDir(), testDir), ".gob")
+		st, err := New(filepath.Join(t.TempDir(), testDir), ".gob")
 		errNil(t, err)
-		isNil(t, kv, false)
-		err = kv.Close()
+		isNil(t, st, false)
+		err = st.Close()
 		errNil(t, err)
 	})
 }
 
-// TestKeyValues_NilReaderBeforeLock — plan item 5
+// TestStore_NilReaderBeforeLock — plan item 5
 // The nil-reader check must happen before the store lock is taken: a nil
 // reader must fail fast with ErrNilReader, not ErrStoreLocked.
-func TestKeyValues_NilReaderBeforeLock(t *testing.T) {
+func TestStore_NilReaderBeforeLock(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
 	// hold the flock raw so acquireStoreLock fails
 	lockFile, err := os.OpenFile(filepath.Join(dir, lockFilename), os.O_RDWR, 0)
@@ -1301,30 +1297,30 @@ func TestKeyValues_NilReaderBeforeLock(t *testing.T) {
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
 	// a nil reader must return ErrNilReader, not ErrStoreLocked
-	err = kv.Set("key", nil)
+	err = st.Set("key", nil)
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrNilReader), true)
 }
 
-// TestKeyValues_FileModTimeInvalidKey — plan item 6
+// TestStore_FileModTimeInvalidKey — plan item 6
 // FileModTime must return the error for an invalid key, consistent with
 // Get/Verify/Set, instead of (UnknownModTime, nil).
-func TestKeyValues_FileModTimeInvalidKey(t *testing.T) {
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
-	_, err := kv.FileModTime("a b")
+func TestStore_FileModTimeInvalidKey(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	_, err := st.FileModTime("a b")
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 }
 
-// TestKeyValues_KeysSorted — plan item 7
+// TestStore_KeysSorted — plan item 7
 // Keys must be returned in sorted order so callers can print or diff them.
-func TestKeyValues_KeysSorted(t *testing.T) {
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
-	errNil(t, kv.Set("b", strings.NewReader("b")))
-	errNil(t, kv.Set("a", strings.NewReader("a")))
-	errNil(t, kv.Set("c", strings.NewReader("c")))
+func TestStore_KeysSorted(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	errNil(t, st.Set("b", strings.NewReader("b")))
+	errNil(t, st.Set("a", strings.NewReader("a")))
+	errNil(t, st.Set("c", strings.NewReader("c")))
 
-	seq, err := kv.Keys()
+	seq, err := st.Keys()
 	errNil(t, err)
 	var keys []string
 	for key := range seq {
@@ -1333,15 +1329,15 @@ func TestKeyValues_KeysSorted(t *testing.T) {
 	equalValues(t, strings.Join(keys, ","), "a,b,c")
 }
 
-// TestKeyValues_SinceNoMutationTypes — plan item 8 (decision)
+// TestStore_SinceNoMutationTypes — plan item 8 (decision)
 // Since with no mutation types must return all records since ts.
 // Decision pending: treat empty as "all" (lean) vs document as-is.
-func TestKeyValues_SinceNoMutationTypes(t *testing.T) {
-	kv := newKeyValues(t, filepath.Join(t.TempDir(), testDir), GobExt)
-	errNil(t, kv.Set("a", strings.NewReader("a")))
-	errNil(t, kv.Set("b", strings.NewReader("b")))
+func TestStore_SinceNoMutationTypes(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
+	errNil(t, st.Set("a", strings.NewReader("a")))
+	errNil(t, st.Set("b", strings.NewReader("b")))
 
-	res, err := kv.Since(0)
+	res, err := st.Since(0)
 	errNil(t, err)
 	var got []string
 	for key, _ := range res {
@@ -1351,12 +1347,12 @@ func TestKeyValues_SinceNoMutationTypes(t *testing.T) {
 	equalValues(t, strings.Join(got, ","), "a,b")
 }
 
-// TestKeyValues_StoreLockFailFast — plan item 10 (decision)
+// TestStore_StoreLockFailFast — plan item 10 (decision)
 // Fail-fast: a writer that finds the store locked gets ErrStoreLocked.
 // Decision pending: keep fail-fast + doc (lean) vs blocking.
-func TestKeyValues_StoreLockFailFast(t *testing.T) {
+func TestStore_StoreLockFailFast(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
 	// hold the flock raw so acquireStoreLock fails
 	lockFile, err := os.OpenFile(filepath.Join(dir, lockFilename), os.O_RDWR, 0)
@@ -1366,45 +1362,45 @@ func TestKeyValues_StoreLockFailFast(t *testing.T) {
 	errNil(t, err)
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
-	err = kv.Set("key", strings.NewReader("x"))
+	err = st.Set("key", strings.NewReader("x"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrStoreLocked), true)
 }
 
-// TestKeyValues_StaleReadsAcrossInstances — plan item 11 (decision)
+// TestStore_StaleReadsAcrossInstances — plan item 11 (decision)
 // A second instance must see the first instance's writes.
 // Decision pending: LOCK_SH + reload (lean) vs document snapshot semantics.
-func TestKeyValues_StaleReadsAcrossInstances(t *testing.T) {
+func TestStore_StaleReadsAcrossInstances(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv1, err := New(dir, GobExt)
+	st1, err := New(dir, GobExt)
 	errNil(t, err)
-	err = kv1.Set("key", strings.NewReader("content"))
+	err = st1.Set("key", strings.NewReader("content"))
 	errNil(t, err)
 
 	// a second instance opens the log — it sees "key"
-	kv2, err := New(dir, GobExt)
+	st2, err := New(dir, GobExt)
 	errNil(t, err)
-	has, err := kv2.Has("key")
+	has, err := st2.Has("key")
 	errNil(t, err)
 	equalValues(t, has, true)
 
 	// instance 1 adds a new key; instance 2 must see it
-	err = kv1.Set("newkey", strings.NewReader("new"))
+	err = st1.Set("newkey", strings.NewReader("new"))
 	errNil(t, err)
-	has, err = kv2.Has("newkey")
+	has, err = st2.Has("newkey")
 	errNil(t, err)
 	equalValues(t, has, true)
 }
 
-// TestKeyValues_DedupMissingFile — plan item 12 (decision)
+// TestStore_DedupMissingFile — plan item 12 (decision)
 // Dedup must not skip a rewrite when the value file is gone: a crashed Set
 // can leave the log record in place with the file missing.
 // Decision pending: dedup checks file exists+size (lean) vs reconcile hashes.
-func TestKeyValues_DedupMissingFile(t *testing.T) {
+func TestStore_DedupMissingFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
-	err := kv.Set("key", strings.NewReader("content"))
+	err := st.Set("key", strings.NewReader("content"))
 	errNil(t, err)
 
 	// delete the value file behind the store's back
@@ -1412,11 +1408,11 @@ func TestKeyValues_DedupMissingFile(t *testing.T) {
 	errNil(t, err)
 
 	// setting the same content again must rewrite the file
-	err = kv.Set("key", strings.NewReader("content"))
+	err = st.Set("key", strings.NewReader("content"))
 	errNil(t, err)
 
 	// the file must exist again with the right content
-	rc, err := kv.Get("key")
+	rc, err := st.Get("key")
 	errNil(t, err)
 	if rc == nil {
 		return
@@ -1427,15 +1423,15 @@ func TestKeyValues_DedupMissingFile(t *testing.T) {
 	equalValues(t, string(data), "content")
 }
 
-// TestKeyValues_DedupAlteredFile — plan item 12 (decision)
+// TestStore_DedupAlteredFile — plan item 12 (decision)
 // Dedup must not skip a rewrite when the value file was altered behind the
 // store's back (different size). A same-size alteration is Verify's job,
 // not dedup's cheap size check.
-func TestKeyValues_DedupAlteredFile(t *testing.T) {
+func TestStore_DedupAlteredFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
-	kv := newKeyValues(t, dir, GobExt)
+	st := newStore(t, dir, GobExt)
 
-	err := kv.Set("key", strings.NewReader("content"))
+	err := st.Set("key", strings.NewReader("content"))
 	errNil(t, err)
 
 	// alter the file behind the store's back (different size)
@@ -1443,10 +1439,10 @@ func TestKeyValues_DedupAlteredFile(t *testing.T) {
 	errNil(t, err)
 
 	// setting the same content again must rewrite the file
-	err = kv.Set("key", strings.NewReader("content"))
+	err = st.Set("key", strings.NewReader("content"))
 	errNil(t, err)
 
 	// Verify must pass: the file matches the log hash
-	err = kv.Verify("key")
+	err = st.Verify("key")
 	errNil(t, err)
 }

@@ -44,7 +44,8 @@ var (
 // 128 is generous for identities while staying well under the filesystem name limit (255 bytes).
 const keyCharLimit = 128
 
-type keyValues struct {
+// Store is a filesystem-backed key-value store. It is safe for concurrent use.
+type Store struct {
 	dir       string
 	ext       string
 	root      *os.Root
@@ -88,7 +89,7 @@ func validateExt(ext string) error {
 // rebuilt from the surviving value files before the instance is returned; a healthy log is a
 // no-op. If another instance holds the store lock, open returns ErrStoreLocked immediately.
 // On every error path the store lock is released and the files are closed.
-func open(dir, ext string, repair bool) (*keyValues, error) {
+func open(dir, ext string, repair bool) (*Store, error) {
 	if err := validateExt(ext); err != nil {
 		return nil, err
 	}
@@ -113,7 +114,7 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 		return nil, err
 	}
 
-	kv := &keyValues{
+	st := &Store{
 		dir:      dir,
 		ext:      ext,
 		root:     root,
@@ -122,7 +123,7 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 
 	// hold the store lock through the load and reconcile pass so no other
 	// instance can be mid-mutation while we clean up
-	if err = kv.acquireStoreLock(); err != nil {
+	if err = st.acquireStoreLock(); err != nil {
 		lockFile.Close()
 		root.Close()
 		return nil, err
@@ -133,28 +134,28 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 	ok := false
 	defer func() {
 		if !ok {
-			kv.releaseStoreLock()
+			st.releaseStoreLock()
 			lockFile.Close()
 			root.Close()
 		}
 	}()
 
-	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
+	if err = st.loadLogRecords(); err != nil && !os.IsNotExist(err) {
 		if !repair || !errors.Is(err, ErrLogCorrupt) {
 			return nil, err
 		}
 		// quarantine the corrupt log for forensics before it is overwritten
-		if err = kv.quarantineLog(); err != nil {
+		if err = st.quarantineLog(); err != nil {
 			return nil, err
 		}
-		records, err := kv.rebuildLog()
+		records, err := st.rebuildLog()
 		if err != nil {
 			return nil, err
 		}
-		if err = kv.writeLogRecords(records); err != nil {
+		if err = st.writeLogRecords(records); err != nil {
 			return nil, err
 		}
-		kv.setLog(records)
+		st.setLog(records)
 		slog.Debug("kevlar: repair",
 			"dir", dir,
 			"quarantined", corruptLogRecordsFilename,
@@ -164,13 +165,13 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 		slog.Debug("kevlar: repair skipped", "dir", dir)
 	}
 
-	if err = kv.reconcile(); err != nil {
+	if err = st.reconcile(); err != nil {
 		return nil, err
 	}
 
-	kv.releaseStoreLock()
+	st.releaseStoreLock()
 	ok = true
-	return kv, nil
+	return st, nil
 }
 
 // New connects a new local key value storage at the specified directory and will use the
@@ -191,7 +192,7 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 //
 // If another instance holds the store lock, New returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
-func New(dir, ext string) (KeyValues, error) {
+func New(dir, ext string) (*Store, error) {
 	return open(dir, ext, false)
 }
 
@@ -207,7 +208,7 @@ func New(dir, ext string) (KeyValues, error) {
 //
 // If another instance holds the store lock, Repair returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
-func Repair(dir, ext string) (KeyValues, error) {
+func Repair(dir, ext string) (*Store, error) {
 	return open(dir, ext, true)
 }
 
@@ -250,50 +251,50 @@ func buildSnapshot(records logRecords) snapshot {
 }
 
 // readSnapshotLocked returns the freshest view of the in-memory log. Caller must hold
-// kv.mtx.RLock. The guard is a stat: when the log is unchanged the shared snapshot is
+// st.mtx.RLock. The guard is a stat: when the log is unchanged the shared snapshot is
 // served; when it changed, the records are decoded into a local snapshot — the shared
 // cache is never written from the read path, so reads never take the write lock.
 // A missing log serves an empty snapshot; any other failure serves the shared snapshot.
 // A closed store serves the shared snapshot without touching the disk.
-func (kv *keyValues) readSnapshotLocked() (snapshot, error) {
-	if kv.closed {
-		return snapshot{kv.log, kv.index, kv.liveCount}, nil
+func (st *Store) readSnapshotLocked() (snapshot, error) {
+	if st.closed {
+		return snapshot{st.log, st.index, st.liveCount}, nil
 	}
-	stat, err := kv.root.Stat(logRecordsFilename)
+	stat, err := st.root.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
 		return snapshot{}, nil
 	}
 	if err != nil {
-		return snapshot{kv.log, kv.index, kv.liveCount}, err
+		return snapshot{st.log, st.index, st.liveCount}, err
 	}
-	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) &&
-		kv.logStat != nil && os.SameFile(kv.logStat, stat) {
-		return snapshot{kv.log, kv.index, kv.liveCount}, nil
+	if st.logSize == stat.Size() && st.logMtime.Equal(stat.ModTime()) &&
+		st.logStat != nil && os.SameFile(st.logStat, stat) {
+		return snapshot{st.log, st.index, st.liveCount}, nil
 	}
 	if stat.Size() == 0 {
-		return snapshot{kv.log, kv.index, kv.liveCount}, ErrLogCorrupt
+		return snapshot{st.log, st.index, st.liveCount}, ErrLogCorrupt
 	}
-	logFile, err := kv.root.Open(logRecordsFilename)
+	logFile, err := st.root.Open(logRecordsFilename)
 	if err != nil {
-		return snapshot{kv.log, kv.index, kv.liveCount}, err
+		return snapshot{st.log, st.index, st.liveCount}, err
 	}
 	defer logFile.Close()
 	var records logRecords
 	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
-		return snapshot{kv.log, kv.index, kv.liveCount}, ErrLogCorrupt
+		return snapshot{st.log, st.index, st.liveCount}, ErrLogCorrupt
 	}
 	return buildSnapshot(records), nil
 }
 
 // setLog replaces the in-memory log and rebuilds the index and live count from it.
-func (kv *keyValues) setLog(records logRecords) {
+func (st *Store) setLog(records logRecords) {
 	snap := buildSnapshot(records)
-	kv.log = records
-	kv.index = snap.index
-	kv.liveCount = snap.liveCount
+	st.log = records
+	st.index = snap.index
+	st.liveCount = snap.liveCount
 }
 
-func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
+func (st *Store) createWriteOnlyFile(name string) (*os.File, error) {
 	// not using O_EXCL intentionally here (meaning new file will be created even if the old exists)
 	// existing file presence would indicate an incomplete write (crash) during previous operation
 	// which among other things would mean:
@@ -301,7 +302,7 @@ func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
 	// - it's unclear what state existing file is, so it's not worth trying to salvage it
 	// - instead we're just ignoring it to avoid blocking (hopefully) good operations
 	// O_TRUNC is required: a leftover file must not leave trailing bytes behind the new content
-	return kv.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	return st.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 }
 
 func sha256Bytes(reader io.Reader) ([]byte, error) {
@@ -311,38 +312,38 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 }
 
 // loadLogRecords reads the log from disk.
-// Caller must hold kv.mtx. Mutations call it holding the store lock (see acquireStoreLock);
+// Caller must hold st.mtx. Mutations call it holding the store lock (see acquireStoreLock);
 // reads call it without the lock, since the log is rewritten atomically and a read sees
 // either the old or the new log. New calls it before the instance is shared, so no
 // locking is needed there
 //
 // The read is skipped when the log is unchanged since the last load (size + mtime + inode):
-// kv.log stays authoritative and the caller avoids a full read+decode
-func (kv *keyValues) loadLogRecords() error {
+// st.log stays authoritative and the caller avoids a full read+decode
+func (st *Store) loadLogRecords() error {
 
-	stat, err := kv.root.Stat(logRecordsFilename)
+	stat, err := st.root.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
-		kv.setLog(nil)
-		kv.logSize, kv.logMtime = 0, time.Time{}
-		kv.logStat = nil
+		st.setLog(nil)
+		st.logSize, st.logMtime = 0, time.Time{}
+		st.logStat = nil
 		return nil
 	} else if err != nil {
 		return err
 	}
 
-	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) &&
-		kv.logStat != nil && os.SameFile(kv.logStat, stat) {
+	if st.logSize == stat.Size() && st.logMtime.Equal(stat.ModTime()) &&
+		st.logStat != nil && os.SameFile(st.logStat, stat) {
 		return nil
 	}
 
 	// a zero-length log is never a valid state (a successful write always
 	// produces a non-empty stream), so it is treated as corrupt
 	if stat.Size() == 0 {
-		slog.Debug("kevlar: empty log file", "dir", kv.dir)
+		slog.Debug("kevlar: empty log file", "dir", st.dir)
 		return ErrLogCorrupt
 	}
 
-	logFile, err := kv.root.Open(logRecordsFilename)
+	logFile, err := st.root.Open(logRecordsFilename)
 	if err != nil {
 		return err
 	}
@@ -354,15 +355,15 @@ func (kv *keyValues) loadLogRecords() error {
 	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
 		return ErrLogCorrupt
 	}
-	kv.setLog(records)
+	st.setLog(records)
 
-	kv.logSize = stat.Size()
-	kv.logMtime = stat.ModTime()
-	kv.logStat = stat
+	st.logSize = stat.Size()
+	st.logMtime = stat.ModTime()
+	st.logStat = stat
 
 	slog.Debug("kevlar: log reload",
-		"dir", kv.dir,
-		"records", len(kv.log),
+		"dir", st.dir,
+		"records", len(st.log),
 	)
 
 	return nil
@@ -372,7 +373,7 @@ func (kv *keyValues) loadLogRecords() error {
 // for the store directory. The lock is held only for the duration of a
 // mutation, so two instances on the same dir serialize their mutations
 // instead of clobbering each other's in-memory logs.
-// Caller must not hold kv.mtx before calling this
+// Caller must not hold st.mtx before calling this
 //
 // The lock is taken non-blocking: if another instance holds the flock, this
 // returns ErrStoreLocked immediately rather than waiting. The caller decides
@@ -381,22 +382,22 @@ func (kv *keyValues) loadLogRecords() error {
 // Reads (Has, Get, Len, Keys, Since, LogModTime, FileModTime, Verify) do not take
 // the lock: they reload the log from disk without it, so they are never blocked by a
 // concurrent mutation.
-func (kv *keyValues) acquireStoreLock() error {
-	kv.mtx.Lock()
-	if kv.closed {
-		kv.mtx.Unlock()
+func (st *Store) acquireStoreLock() error {
+	st.mtx.Lock()
+	if st.closed {
+		st.mtx.Unlock()
 		return ErrClosed
 	}
-	if err := syscall.Flock(int(kv.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		kv.mtx.Unlock()
+	if err := syscall.Flock(int(st.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		st.mtx.Unlock()
 		return ErrStoreLocked
 	}
 	return nil
 }
 
-func (kv *keyValues) releaseStoreLock() {
-	syscall.Flock(int(kv.lockFile.Fd()), syscall.LOCK_UN)
-	kv.mtx.Unlock()
+func (st *Store) releaseStoreLock() {
+	syscall.Flock(int(st.lockFile.Fd()), syscall.LOCK_UN)
+	st.mtx.Unlock()
 }
 
 // reconcile cleans up files left behind by interrupted operations:
@@ -404,8 +405,8 @@ func (kv *keyValues) releaseStoreLock() {
 // - value files with no alive log record (a crashed Set wrote the value, but never wrote the log record)
 // The store owns the directory: files with no alive record are deleted here.
 // Backups and other data should live outside the store directory
-func (kv *keyValues) reconcile() error {
-	dirFile, err := kv.root.Open(".")
+func (st *Store) reconcile() error {
+	dirFile, err := st.root.Open(".")
 	if err != nil {
 		return err
 	}
@@ -416,9 +417,9 @@ func (kv *keyValues) reconcile() error {
 	}
 
 	owned := make(map[string]bool)
-	for key, rec := range kv.index {
+	for key, rec := range st.index {
 		if rec.Mt != Cut {
-			owned[kv.valueFilename(key)] = true
+			owned[st.valueFilename(key)] = true
 		}
 	}
 
@@ -433,16 +434,16 @@ func (kv *keyValues) reconcile() error {
 			// (<value filename>.new) and the log temp file
 			stem := strings.TrimSuffix(name, newExt)
 			if name == logRecordsFilename+newExt ||
-				(kv.ext != "" && strings.HasSuffix(stem, kv.ext)) {
-				if err := kv.root.Remove(name); err != nil {
+				(st.ext != "" && strings.HasSuffix(stem, st.ext)) {
+				if err := st.root.Remove(name); err != nil {
 					return err
 				}
 				deleted = append(deleted, name)
 			}
 			continue
 		}
-		if kv.ext != "" && strings.HasSuffix(name, kv.ext) && !owned[name] {
-			if err := kv.root.Remove(name); err != nil {
+		if st.ext != "" && strings.HasSuffix(name, st.ext) && !owned[name] {
+			if err := st.root.Remove(name); err != nil {
 				return err
 			}
 			deleted = append(deleted, name)
@@ -450,7 +451,7 @@ func (kv *keyValues) reconcile() error {
 	}
 	if len(deleted) > 0 {
 		slog.Debug("kevlar: reconcile",
-			"dir", kv.dir,
+			"dir", st.dir,
 			"deleted", deleted,
 		)
 	}
@@ -460,13 +461,13 @@ func (kv *keyValues) reconcile() error {
 // quarantineLog copies the corrupt log to the quarantine filename for forensics.
 // The copy is fatal: the corrupt log must not be silently destroyed, so a failed
 // quarantine aborts the repair and leaves the corrupt log in place
-func (kv *keyValues) quarantineLog() error {
-	src, err := kv.root.Open(logRecordsFilename)
+func (st *Store) quarantineLog() error {
+	src, err := st.root.Open(logRecordsFilename)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	dst, err := kv.root.OpenFile(corruptLogRecordsFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	dst, err := st.root.OpenFile(corruptLogRecordsFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -490,8 +491,8 @@ func (kv *keyValues) quarantineLog() error {
 // A file whose stem is not a valid key aborts the repair.
 // Temp files and the quarantine file are skipped; the reconcile pass cleans up temp files
 // afterwards
-func (kv *keyValues) rebuildLog() (logRecords, error) {
-	dirFile, err := kv.root.Open(".")
+func (st *Store) rebuildLog() (logRecords, error) {
+	dirFile, err := st.root.Open(".")
 	if err != nil {
 		return nil, err
 	}
@@ -509,14 +510,14 @@ func (kv *keyValues) rebuildLog() (logRecords, error) {
 		if strings.HasSuffix(name, newExt) {
 			continue
 		}
-		if kv.ext != "" && !strings.HasSuffix(name, kv.ext) {
+		if st.ext != "" && !strings.HasSuffix(name, st.ext) {
 			continue
 		}
-		key, err := kv.validateKey(strings.TrimSuffix(name, kv.ext))
+		key, err := st.validateKey(strings.TrimSuffix(name, st.ext))
 		if err != nil {
 			return nil, err
 		}
-		f, err := kv.root.Open(name)
+		f, err := st.root.Open(name)
 		if err != nil {
 			return nil, err
 		}
@@ -525,7 +526,7 @@ func (kv *keyValues) rebuildLog() (logRecords, error) {
 		if err != nil {
 			return nil, err
 		}
-		stat, err := kv.root.Stat(name)
+		stat, err := st.root.Stat(name)
 		if err != nil {
 			return nil, err
 		}
@@ -537,14 +538,14 @@ func (kv *keyValues) rebuildLog() (logRecords, error) {
 		})
 	}
 	slog.Debug("kevlar: rebuild",
-		"dir", kv.dir,
+		"dir", st.dir,
 		"records", len(records),
 	)
 	return records, nil
 }
 
-func (kv *keyValues) valueFilename(key string) string {
-	return key + kv.ext
+func (st *Store) valueFilename(key string) string {
+	return key + st.ext
 }
 
 // validateKey normalizes and validates a key.
@@ -556,7 +557,7 @@ func (kv *keyValues) valueFilename(key string) string {
 // contain "$", which is not allowed.
 // The reserved-key guard refuses the log filename: "_log" is a valid key by construction,
 // but its filename would collide with the log.
-func (kv *keyValues) validateKey(key string) (string, error) {
+func (st *Store) validateKey(key string) (string, error) {
 	if key == "" {
 		return "", ErrKeyEmpty
 	}
@@ -568,17 +569,17 @@ func (kv *keyValues) validateKey(key string) (string, error) {
 			return "", ErrKeyUnsafe
 		}
 	}
-	if kv.valueFilename(key) == logRecordsFilename {
+	if st.valueFilename(key) == logRecordsFilename {
 		return "", ErrKeyReserved
 	}
 	return key, nil
 }
 
-func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
+func (st *Store) writeAtomically(name string, r io.Reader) error {
 
 	newName := name + newExt
 
-	newFile, err := kv.createWriteOnlyFile(newName)
+	newFile, err := st.createWriteOnlyFile(newName)
 	if err != nil {
 		return err
 	}
@@ -597,34 +598,34 @@ func (kv *keyValues) writeAtomically(name string, r io.Reader) error {
 		return err
 	}
 
-	return kv.moveIntoPlace(newName, name)
+	return st.moveIntoPlace(newName, name)
 }
 
 // moveIntoPlace moves the temp file into place and fsyncs the directory so the rename is durable
-func (kv *keyValues) moveIntoPlace(newName, name string) error {
-	if _, err := kv.root.Stat(newName); err != nil {
+func (st *Store) moveIntoPlace(newName, name string) error {
+	if _, err := st.root.Stat(newName); err != nil {
 		return err
 	}
-	if err := kv.root.Rename(newName, name); err != nil {
+	if err := st.root.Rename(newName, name); err != nil {
 		return err
 	}
-	return kv.syncDir()
+	return st.syncDir()
 }
 
 // valueFileIntact reports whether the value file exists and holds exactly the payload size.
 // The log hash is the cheap dedup signal, but the file may be missing or altered behind the
 // store's back; a missing file or a size mismatch means the payload must be rewritten.
 // A same-size alteration is Verify's job, not dedup's cheap size check.
-func (kv *keyValues) valueFileIntact(key string, size int64) bool {
-	stat, err := kv.root.Stat(kv.valueFilename(key))
+func (st *Store) valueFileIntact(key string, size int64) bool {
+	stat, err := st.root.Stat(st.valueFilename(key))
 	if err != nil {
 		return false
 	}
 	return stat.Size() == size
 }
 
-func (kv *keyValues) syncDir() error {
-	dirFile, err := kv.root.Open(".")
+func (st *Store) syncDir() error {
+	dirFile, err := st.root.Open(".")
 	if err != nil {
 		return err
 	}
@@ -633,7 +634,7 @@ func (kv *keyValues) syncDir() error {
 }
 
 // createLogRecord appends a new Create log record
-func (kv *keyValues) createLogRecord(key string, hash []byte) error {
+func (st *Store) createLogRecord(key string, hash []byte) error {
 	rec := &logRecord{
 		Id:   key,
 		Ts:   timeNow(),
@@ -642,24 +643,24 @@ func (kv *keyValues) createLogRecord(key string, hash []byte) error {
 	}
 
 	// build a new log rather than appending in place, so a failed write
-	// leaves kv.log untouched (disk and memory stay consistent)
-	newLog := make(logRecords, 0, len(kv.log)+1)
-	newLog = append(newLog, kv.log...)
+	// leaves st.log untouched (disk and memory stay consistent)
+	newLog := make(logRecords, 0, len(st.log)+1)
+	newLog = append(newLog, st.log...)
 	newLog = append(newLog, rec)
-	if err := kv.writeLogRecords(newLog); err != nil {
+	if err := st.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	kv.setLog(newLog)
+	st.setLog(newLog)
 	return nil
 }
 
 // updateLogRecord removes all existing log records of type Update and
 // appends a new Update log record
-func (kv *keyValues) updateLogRecord(key string, hash []byte) error {
-	// build a new log rather than mutating kv.log in place, so a failed
-	// write leaves kv.log untouched (disk and memory stay consistent)
-	compactedLogRecords := make(logRecords, 0, len(kv.log))
-	for _, lr := range kv.log {
+func (st *Store) updateLogRecord(key string, hash []byte) error {
+	// build a new log rather than mutating st.log in place, so a failed
+	// write leaves st.log untouched (disk and memory stay consistent)
+	compactedLogRecords := make(logRecords, 0, len(st.log))
+	for _, lr := range st.log {
 		if lr.Id == key && lr.Mt == Update {
 			continue
 		}
@@ -674,20 +675,20 @@ func (kv *keyValues) updateLogRecord(key string, hash []byte) error {
 	}
 	compactedLogRecords = append(compactedLogRecords, updLr)
 
-	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
+	if err := st.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	kv.setLog(compactedLogRecords)
+	st.setLog(compactedLogRecords)
 	return nil
 }
 
 // cutLogRecord removes all existing log records (any type) for this key and
 // appends a new Cut log record
-func (kv *keyValues) cutLogRecord(key string) error {
-	// build a new log rather than mutating kv.log in place, so a failed
-	// write leaves kv.log untouched (disk and memory stay consistent)
-	compactedLogRecords := make(logRecords, 0, len(kv.log))
-	for _, lr := range kv.log {
+func (st *Store) cutLogRecord(key string) error {
+	// build a new log rather than mutating st.log in place, so a failed
+	// write leaves st.log untouched (disk and memory stay consistent)
+	compactedLogRecords := make(logRecords, 0, len(st.log))
+	for _, lr := range st.log {
 		if lr.Id == key {
 			continue
 		}
@@ -701,53 +702,53 @@ func (kv *keyValues) cutLogRecord(key string) error {
 	}
 	compactedLogRecords = append(compactedLogRecords, rec)
 
-	if err := kv.writeLogRecords(compactedLogRecords); err != nil {
+	if err := st.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	kv.setLog(compactedLogRecords)
+	st.setLog(compactedLogRecords)
 	return nil
 }
 
 // writeLogRecord appends a record to the log and writes it.
 // Used by tests that need to force a log write without changing records; all other
 // callers hold the mutex and use writeLogRecords
-func (kv *keyValues) writeLogRecord(rec *logRecord) error {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+func (st *Store) writeLogRecord(rec *logRecord) error {
+	st.mtx.Lock()
+	defer st.mtx.Unlock()
 	if rec == nil {
-		return kv.writeLogRecords(kv.log)
+		return st.writeLogRecords(st.log)
 	}
 	// build a new log rather than appending in place, so a failed write
-	// leaves kv.log untouched (disk and memory stay consistent)
-	newLog := make(logRecords, 0, len(kv.log)+1)
-	newLog = append(newLog, kv.log...)
+	// leaves st.log untouched (disk and memory stay consistent)
+	newLog := make(logRecords, 0, len(st.log)+1)
+	newLog = append(newLog, st.log...)
 	newLog = append(newLog, rec)
-	if err := kv.writeLogRecords(newLog); err != nil {
+	if err := st.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	kv.setLog(newLog)
+	st.setLog(newLog)
 	return nil
 }
 
-// writeLogRecords writes the given records atomically. Caller must hold kv.mtx
-func (kv *keyValues) writeLogRecords(records logRecords) error {
+// writeLogRecords writes the given records atomically. Caller must hold st.mtx
+func (st *Store) writeLogRecords(records logRecords) error {
 	buf := new(bytes.Buffer)
 	if err := gob.NewEncoder(buf).Encode(records); err != nil {
 		return err
 	}
-	if err := kv.writeAtomically(logRecordsFilename, buf); err != nil {
+	if err := st.writeAtomically(logRecordsFilename, buf); err != nil {
 		return err
 	}
 	// refresh the identity so the next loadLogRecords skips the read
-	if stat, err := kv.root.Stat(logRecordsFilename); err == nil {
-		kv.logSize = stat.Size()
-		kv.logMtime = stat.ModTime()
+	if stat, err := st.root.Stat(logRecordsFilename); err == nil {
+		st.logSize = stat.Size()
+		st.logMtime = stat.ModTime()
 	}
 	return nil
 }
 
-func (kv *keyValues) currentHash(key string) []byte {
-	if rec, ok := kv.index[key]; ok {
+func (st *Store) currentHash(key string) []byte {
+	if rec, ok := st.index[key]; ok {
 		// that should work even if the log record is Cut type
 		return rec.Hash
 	}
@@ -755,10 +756,10 @@ func (kv *keyValues) currentHash(key string) []byte {
 }
 
 // Len returns the number of live keys, or an error if the log cannot be read.
-func (kv *keyValues) Len() (int, error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	snap, err := kv.readSnapshotLocked()
+func (st *Store) Len() (int, error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return 0, err
 	}
@@ -768,10 +769,10 @@ func (kv *keyValues) Len() (int, error) {
 // Keys returns an iterator over the stored keys in sorted order, or an error if the log
 // cannot be read. The iterator is a snapshot taken under the mutex at call time, not a
 // live view of the store.
-func (kv *keyValues) Keys() (iter.Seq[string], error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	snap, err := kv.readSnapshotLocked()
+func (st *Store) Keys() (iter.Seq[string], error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -791,21 +792,21 @@ func (kv *keyValues) Keys() (iter.Seq[string], error) {
 	}, nil
 }
 
-func (kv *keyValues) hasLocked(key string) bool {
-	rec, ok := kv.index[key]
+func (st *Store) hasLocked(key string) bool {
+	rec, ok := st.index[key]
 	return ok && rec.Mt != Cut
 }
 
 // Has reports whether the key is stored, or an error if the key is invalid or the log
 // cannot be read.
-func (kv *keyValues) Has(key string) (bool, error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	key, err := kv.validateKey(key)
+func (st *Store) Has(key string) (bool, error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	key, err := st.validateKey(key)
 	if err != nil {
 		return false, err
 	}
-	snap, err := kv.readSnapshotLocked()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return false, err
 	}
@@ -821,18 +822,18 @@ func (kv *keyValues) Has(key string) (bool, error) {
 // is ErrKeyNotFound even if the file remains on disk (e.g. after a crash
 // between the Cut steps). A file from a mid-flight Set is likewise not returned.
 // An unreadable log is returned as an error.
-func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
-	key, err := kv.validateKey(key)
+func (st *Store) Get(key string) (io.ReadCloser, error) {
+	key, err := st.validateKey(key)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	if kv.closed {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	if st.closed {
 		return nil, ErrClosed
 	}
-	snap, err := kv.readSnapshotLocked()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -840,7 +841,7 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	if !ok || rec.Mt == Cut {
 		return nil, ErrKeyNotFound
 	}
-	rc, err := kv.root.Open(kv.valueFilename(key))
+	rc, err := st.root.Open(st.valueFilename(key))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrKeyNotFound
@@ -856,31 +857,31 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 // It is not transactional: a concurrent Set on another instance may change the file mid-check.
 // Returns nil if they match, ErrKeyNotFound if the key is not stored, and ErrValueMismatch if
 // the file is missing or its hash differs. An unreadable log is returned as an error.
-func (kv *keyValues) Verify(key string) error {
-	key, err := kv.validateKey(key)
+func (st *Store) Verify(key string) error {
+	key, err := st.validateKey(key)
 	if err != nil {
 		return err
 	}
 	start := time.Now()
-	kv.mtx.RLock()
-	if kv.closed {
-		kv.mtx.RUnlock()
+	st.mtx.RLock()
+	if st.closed {
+		st.mtx.RUnlock()
 		return ErrClosed
 	}
-	snap, err := kv.readSnapshotLocked()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
-		kv.mtx.RUnlock()
+		st.mtx.RUnlock()
 		return err
 	}
 
 	record := snap.index[key]
 	if record == nil || record.Mt == Cut {
-		kv.mtx.RUnlock()
+		st.mtx.RUnlock()
 		return ErrKeyNotFound
 	}
 	// the hash is computed outside the lock, so concurrent reads are not blocked
-	rc, err := kv.root.Open(kv.valueFilename(key))
-	kv.mtx.RUnlock()
+	rc, err := st.root.Open(st.valueFilename(key))
+	st.mtx.RUnlock()
 	if err != nil {
 		return ErrValueMismatch
 	}
@@ -905,8 +906,8 @@ func (kv *keyValues) Verify(key string) error {
 // If another instance holds the store lock, Set returns ErrStoreLocked immediately —
 // the payload is not written and no log record is written. Retry with backoff or
 // handle the error.
-func (kv *keyValues) Set(key string, reader io.Reader) error {
-	key, err := kv.validateKey(key)
+func (st *Store) Set(key string, reader io.Reader) error {
+	key, err := st.validateKey(key)
 	if err != nil {
 		return err
 	}
@@ -914,19 +915,19 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 		return ErrNilReader
 	}
 	start := time.Now()
-	if err := kv.acquireStoreLock(); err != nil {
+	if err := st.acquireStoreLock(); err != nil {
 		return err
 	}
-	defer kv.releaseStoreLock()
+	defer st.releaseStoreLock()
 	// reload the log so concurrent instances on the same dir don't clobber each other's records
-	if err := kv.loadLogRecords(); err != nil {
+	if err := st.loadLogRecords(); err != nil {
 		return err
 	}
 
 	// stream the payload to a temp file while hashing it; the temp file is
 	// moved into place only if the value actually changed
-	newName := kv.valueFilename(key) + newExt
-	newFile, err := kv.createWriteOnlyFile(newName)
+	newName := st.valueFilename(key) + newExt
+	newFile, err := st.createWriteOnlyFile(newName)
 	if err != nil {
 		return err
 	}
@@ -945,25 +946,25 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 	}
 
 	hashBytes := hash.Sum(nil)
-	currentHash := kv.currentHash(key)
+	currentHash := st.currentHash(key)
 
-	if slices.Equal(hashBytes, currentHash) && kv.valueFileIntact(key, size) {
+	if slices.Equal(hashBytes, currentHash) && st.valueFileIntact(key, size) {
 		// the payload matches the log hash and the value file is intact:
 		// discard the temp file and skip the write
-		kv.root.Remove(newName)
+		st.root.Remove(newName)
 		debugf(start, "kevlar: set skipped", "key", key, "deduped", true)
 		return nil
 	}
 
-	if err = kv.moveIntoPlace(newName, kv.valueFilename(key)); err != nil {
+	if err = st.moveIntoPlace(newName, st.valueFilename(key)); err != nil {
 		return err
 	}
 
-	switch kv.hasLocked(key) {
+	switch st.hasLocked(key) {
 	case true:
-		err = kv.updateLogRecord(key, hashBytes)
+		err = st.updateLogRecord(key, hashBytes)
 	default:
-		err = kv.createLogRecord(key, hashBytes)
+		err = st.createLogRecord(key, hashBytes)
 	}
 	if err != nil {
 		return err
@@ -979,21 +980,21 @@ func (kv *keyValues) Set(key string, reader io.Reader) error {
 //
 // If another instance holds the store lock, Cut returns ErrStoreLocked immediately —
 // nothing is removed and no log record is written. Retry with backoff or handle the error.
-func (kv *keyValues) Cut(key string) error {
-	key, err := kv.validateKey(key)
+func (st *Store) Cut(key string) error {
+	key, err := st.validateKey(key)
 	if err != nil {
 		return err
 	}
 	start := time.Now()
-	if err := kv.acquireStoreLock(); err != nil {
+	if err := st.acquireStoreLock(); err != nil {
 		return err
 	}
-	defer kv.releaseStoreLock()
+	defer st.releaseStoreLock()
 	// reload the log so concurrent instances on the same dir don't clobber each other's records
-	if err := kv.loadLogRecords(); err != nil {
+	if err := st.loadLogRecords(); err != nil {
 		return err
 	}
-	if !kv.hasLocked(key) {
+	if !st.hasLocked(key) {
 		return nil
 	}
 
@@ -1001,13 +1002,13 @@ func (kv *keyValues) Cut(key string) error {
 	// between the two leaves an orphan value file, which the startup
 	// reconcile pass removes.
 	// The old order left a live record with a missing file, which nothing could recover
-	if err := kv.cutLogRecord(key); err != nil {
+	if err := st.cutLogRecord(key); err != nil {
 		return err
 	}
 
-	absValueFilename := kv.valueFilename(key)
-	if _, err := kv.root.Stat(absValueFilename); err == nil {
-		if err = kv.root.Remove(absValueFilename); err != nil {
+	absValueFilename := st.valueFilename(key)
+	if _, err := st.root.Stat(absValueFilename); err == nil {
+		if err = st.root.Remove(absValueFilename); err != nil {
 			return err
 		}
 	}
@@ -1020,10 +1021,10 @@ func (kv *keyValues) Cut(key string) error {
 // the given mutation types, or an error if the log cannot be read. With no mutation types,
 // all records are returned. The last matching record wins, so the returned set is a snapshot
 // of the effective state.
-func (kv *keyValues) Since(ts int64, mts ...MutationType) (iter.Seq2[string, MutationType], error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	snap, err := kv.readSnapshotLocked()
+func (st *Store) Since(ts int64, mts ...MutationType) (iter.Seq2[string, MutationType], error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -1038,14 +1039,14 @@ func (kv *keyValues) Since(ts int64, mts ...MutationType) (iter.Seq2[string, Mut
 
 // LogModTime returns the log timestamp of the last record for the key, or UnknownModTime
 // if the key has no records, or an error if the key is invalid or the log cannot be read.
-func (kv *keyValues) LogModTime(key string) (int64, error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	key, err := kv.validateKey(key)
+func (st *Store) LogModTime(key string) (int64, error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	key, err := st.validateKey(key)
 	if err != nil {
 		return UnknownModTime, err
 	}
-	snap, err := kv.readSnapshotLocked()
+	snap, err := st.readSnapshotLocked()
 	if err != nil {
 		return UnknownModTime, err
 	}
@@ -1057,17 +1058,17 @@ func (kv *keyValues) LogModTime(key string) (int64, error) {
 
 // FileModTime returns the value file's mtime in seconds, or UnknownModTime
 // (without an error) if the key has no value file.
-func (kv *keyValues) FileModTime(key string) (int64, error) {
-	kv.mtx.RLock()
-	defer kv.mtx.RUnlock()
-	if kv.closed {
+func (st *Store) FileModTime(key string) (int64, error) {
+	st.mtx.RLock()
+	defer st.mtx.RUnlock()
+	if st.closed {
 		return UnknownModTime, ErrClosed
 	}
-	key, err := kv.validateKey(key)
+	key, err := st.validateKey(key)
 	if err != nil {
 		return UnknownModTime, err
 	}
-	if stat, err := kv.root.Stat(kv.valueFilename(key)); err == nil {
+	if stat, err := st.root.Stat(st.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil
 	} else if os.IsNotExist(err) {
 		return UnknownModTime, nil
@@ -1079,16 +1080,16 @@ func (kv *keyValues) FileModTime(key string) (int64, error) {
 // Close releases the store's resources (the lock file and the root).
 // It is idempotent. File-backed operations after Close return ErrClosed; in-memory
 // reads (Len, Keys, Has, Since, LogModTime) still work
-func (kv *keyValues) Close() error {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
-	if kv.closed {
+func (st *Store) Close() error {
+	st.mtx.Lock()
+	defer st.mtx.Unlock()
+	if st.closed {
 		return nil
 	}
-	kv.closed = true
+	st.closed = true
 	// best-effort: close both even on error
-	err := kv.lockFile.Close()
-	if rerr := kv.root.Close(); err == nil {
+	err := st.lockFile.Close()
+	if rerr := st.root.Close(); err == nil {
 		err = errors.Join(rerr, err)
 	}
 	return err
