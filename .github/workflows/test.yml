@@ -21,3 +21,5 @@ jobs:
       run: go vet ./...
     - name: Test
       run: go test -race -cover . -v
+    - name: Concurrency
+      run: go test -race -count=3 -run 'Goroutine|Concurrent|TwoInstances|StaleReads' .
