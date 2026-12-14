@@ -74,6 +74,115 @@ func validateExt(ext string) error {
 	return nil
 }
 
+// open connects to the store at dir and returns a healthy instance. The store owns the
+// directory: it removes files with no alive log record (orphan value files from a crashed
+// Set) and temp files left behind by interrupted writes, so backups and other data should
+// live outside the store directory.
+//
+// If repair is true and the log is corrupt, the corrupt log is quarantined and the log is
+// rebuilt from the surviving value files before the instance is returned; a healthy log is a
+// no-op. If another instance holds the store lock, open returns ErrStoreLocked immediately.
+// On every error path the store lock is released and the files are closed.
+func open(dir, ext string, repair bool) (*keyValues, error) {
+	if err := validateExt(ext); err != nil {
+		return nil, err
+	}
+
+	// make sure dir we're connecting to exists
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if err = os.MkdirAll(dir, 0755); err != nil {
+			return nil, err
+		}
+	}
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	// the lock file is opened once and held for the instance's lifetime;
+	// the flock is taken per mutation (see acquireStoreLock)
+	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+
+	kv := &keyValues{
+		dir:      dir,
+		ext:      ext,
+		root:     root,
+		lockFile: lockFile,
+		mtx:      new(sync.Mutex),
+	}
+
+	// hold the store lock through the load and reconcile pass so no other
+	// instance can be mid-mutation while we clean up
+	if err = kv.acquireStoreLock(); err != nil {
+		lockFile.Close()
+		root.Close()
+		return nil, err
+	}
+
+	// on any error after acquiring the lock, release it and close the files;
+	// the success path releases the lock explicitly and sets ok
+	ok := false
+	defer func() {
+		if !ok {
+			kv.releaseStoreLock()
+			lockFile.Close()
+			root.Close()
+		}
+	}()
+
+	repaired := false
+	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
+		if !repair || !errors.Is(err, ErrLogCorrupt) {
+			slog.Error("kevlar: log load failed", "dir", dir, "err", err)
+			return nil, err
+		}
+		// quarantine the corrupt log for forensics before it is overwritten
+		if err = kv.quarantineLog(); err != nil {
+			slog.Error("kevlar: quarantine failed", "dir", dir, "err", err)
+			return nil, err
+		}
+		records, err := kv.rebuildLog()
+		if err != nil {
+			slog.Error("kevlar: rebuild failed", "dir", dir, "err", err)
+			return nil, err
+		}
+		if err = kv.writeLogRecords(records); err != nil {
+			slog.Error("kevlar: repair write failed", "dir", dir, "err", err)
+			return nil, err
+		}
+		kv.log = records
+		repaired = true
+		slog.Info("kevlar: repair",
+			"dir", dir,
+			"quarantined", corruptLogRecordsFilename,
+			"records", len(records),
+		)
+	} else if err == nil && repair {
+		slog.Debug("kevlar: repair skipped", "dir", dir)
+	}
+
+	if err = kv.reconcile(); err != nil {
+		slog.Error("kevlar: reconcile failed", "dir", dir, "err", err)
+		return nil, err
+	}
+
+	kv.releaseStoreLock()
+	ok = true
+	if !repaired {
+		slog.Info("kevlar: opened",
+			"dir", dir,
+			"ext", ext,
+			"records", len(kv.log),
+		)
+	}
+	return kv, nil
+}
+
 // New connects a new local key value storage at the specified directory and will use the
 // specified extension for the value files.
 // The store owns the directory: at startup it removes files with no alive log record (orphan
@@ -93,69 +202,7 @@ func validateExt(ext string) error {
 // If another instance holds the store lock, New returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
 func New(dir, ext string) (KeyValues, error) {
-	if err := validateExt(ext); err != nil {
-		return nil, err
-	}
-
-	// make sure dir we're connecting to exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return nil, err
-		}
-	}
-
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	// the lock file is opened once and held for the instance's lifetime;
-	// the flock is taken per mutation (see acquireStoreLock)
-	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		root.Close()
-		return nil, err
-	}
-
-	kv := &keyValues{
-		dir:      dir,
-		ext:      ext,
-		root:     root,
-		lockFile: lockFile,
-		mtx:      new(sync.Mutex),
-	}
-
-	// hold the store lock through the load and reconcile pass so no other
-	// instance can be mid-mutation while we clean up
-	if err = kv.acquireStoreLock(); err != nil {
-		lockFile.Close()
-		root.Close()
-		return nil, err
-	}
-
-	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
-		slog.Error("kevlar: log load failed", "dir", dir, "err", err)
-		kv.releaseStoreLock()
-		lockFile.Close()
-		root.Close()
-		return nil, err
-	}
-
-	if err = kv.reconcile(); err != nil {
-		slog.Error("kevlar: reconcile failed", "dir", dir, "err", err)
-		kv.releaseStoreLock()
-		lockFile.Close()
-		root.Close()
-		return nil, err
-	}
-
-	kv.releaseStoreLock()
-	slog.Info("kevlar: opened",
-		"dir", dir,
-		"ext", ext,
-		"records", len(kv.log),
-	)
-	return kv, nil
+	return open(dir, ext, false)
 }
 
 // Repair rebuilds the log from the value files when the log is corrupt.
@@ -171,106 +218,7 @@ func New(dir, ext string) (KeyValues, error) {
 // If another instance holds the store lock, Repair returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
 func Repair(dir, ext string) (KeyValues, error) {
-	if err := validateExt(ext); err != nil {
-		return nil, err
-	}
-
-	// make sure dir we're connecting to exists
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return nil, err
-		}
-	}
-
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-
-	// the lock file is opened once and held for the instance's lifetime;
-	// the flock is taken per mutation (see acquireStoreLock)
-	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		root.Close()
-		return nil, err
-	}
-
-	kv := &keyValues{
-		dir:      dir,
-		ext:      ext,
-		root:     root,
-		lockFile: lockFile,
-		mtx:      new(sync.Mutex),
-	}
-
-	// hold the store lock through the load and reconcile pass so no other
-	// instance can be mid-mutation while we clean up
-	if err = kv.acquireStoreLock(); err != nil {
-		lockFile.Close()
-		root.Close()
-		return nil, err
-	}
-
-	repaired := false
-	if err = kv.loadLogRecords(); err != nil && !os.IsNotExist(err) {
-		if !errors.Is(err, ErrLogCorrupt) {
-			slog.Error("kevlar: log load failed", "dir", dir, "err", err)
-			kv.releaseStoreLock()
-			lockFile.Close()
-			root.Close()
-			return nil, err
-		}
-		// quarantine the corrupt log for forensics before it is overwritten
-		if err = kv.quarantineLog(); err != nil {
-			slog.Error("kevlar: quarantine failed", "dir", dir, "err", err)
-			kv.releaseStoreLock()
-			lockFile.Close()
-			root.Close()
-			return nil, err
-		}
-		records, err := kv.rebuildLog()
-		if err != nil {
-			slog.Error("kevlar: rebuild failed", "dir", dir, "err", err)
-			kv.releaseStoreLock()
-			lockFile.Close()
-			root.Close()
-			return nil, err
-		}
-		if err = kv.writeLogRecords(records); err != nil {
-			slog.Error("kevlar: repair write failed", "dir", dir, "err", err)
-			kv.releaseStoreLock()
-			lockFile.Close()
-			root.Close()
-			return nil, err
-		}
-		kv.log = records
-		repaired = true
-		slog.Info("kevlar: repair",
-			"dir", dir,
-			"quarantined", corruptLogRecordsFilename,
-			"records", len(records),
-		)
-	} else if err == nil {
-		slog.Debug("kevlar: repair skipped", "dir", dir)
-	}
-
-	if err = kv.reconcile(); err != nil {
-		slog.Error("kevlar: reconcile failed", "dir", dir, "err", err)
-		kv.releaseStoreLock()
-		lockFile.Close()
-		root.Close()
-		return nil, err
-	}
-
-	kv.releaseStoreLock()
-	if !repaired {
-		slog.Info("kevlar: opened",
-			"dir", dir,
-			"ext", ext,
-			"records", len(kv.log),
-		)
-	}
-	return kv, nil
+	return open(dir, ext, true)
 }
 
 func timeNow() int64 {
