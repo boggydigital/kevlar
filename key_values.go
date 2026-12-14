@@ -802,6 +802,10 @@ func (kv *keyValues) Has(key string) bool {
 // Get opens the value file for the key and returns a ReadCloser for it. The
 // caller holds a snapshot of the file at call time: a concurrent Set replaces
 // the file, but this reader reads the old inode.
+//
+// The log is checked first: a key with no alive record — missing, or cut —
+// is ErrKeyNotFound even if the file remains on disk (e.g. after a crash
+// between the Cut steps). A file from a mid-flight Set is likewise not returned.
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	key, err := kv.validateKey(key)
 	if err != nil {
@@ -812,6 +816,10 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	defer kv.mtx.Unlock()
 	if kv.closed {
 		return nil, ErrClosed
+	}
+	kv.reloadForRead()
+	if !kv.hasLocked(key) {
+		return nil, ErrKeyNotFound
 	}
 	rc, err := kv.root.Open(kv.valueFilename(key))
 	if err != nil {
