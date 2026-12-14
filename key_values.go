@@ -52,7 +52,7 @@ type keyValues struct {
 	log       logRecords
 	index     map[string]*logRecord
 	liveCount int
-	mtx       *sync.Mutex
+	mtx       sync.RWMutex
 	closed    bool
 	logSize   int64
 	logMtime  time.Time
@@ -118,7 +118,6 @@ func open(dir, ext string, repair bool) (*keyValues, error) {
 		ext:      ext,
 		root:     root,
 		lockFile: lockFile,
-		mtx:      new(sync.Mutex),
 	}
 
 	// hold the store lock through the load and reconcile pass so no other
@@ -228,19 +227,70 @@ func debugf(start time.Time, msg string, keysAndValues ...any) {
 	slog.Debug(msg, args...)
 }
 
-// setLog replaces the in-memory log and rebuilds the index and live count from it.
-func (kv *keyValues) setLog(records logRecords) {
-	kv.log = records
-	kv.index = make(map[string]*logRecord, len(records))
+// snapshot is a read-only view of the in-memory log.
+type snapshot struct {
+	log       logRecords
+	index     map[string]*logRecord
+	liveCount int
+}
+
+// buildSnapshot builds a snapshot from the given records.
+func buildSnapshot(records logRecords) snapshot {
+	index := make(map[string]*logRecord, len(records))
 	for _, lr := range records {
-		kv.index[lr.Id] = lr
+		index[lr.Id] = lr
 	}
-	kv.liveCount = 0
-	for _, lr := range kv.index {
+	liveCount := 0
+	for _, lr := range index {
 		if lr.Mt != Cut {
-			kv.liveCount++
+			liveCount++
 		}
 	}
+	return snapshot{records, index, liveCount}
+}
+
+// readSnapshotLocked returns the freshest view of the in-memory log. Caller must hold
+// kv.mtx.RLock. The guard is a stat: when the log is unchanged the shared snapshot is
+// served; when it changed, the records are decoded into a local snapshot — the shared
+// cache is never written from the read path, so reads never take the write lock.
+// A missing log serves an empty snapshot; any other failure serves the shared snapshot.
+// A closed store serves the shared snapshot without touching the disk.
+func (kv *keyValues) readSnapshotLocked() (snapshot, error) {
+	if kv.closed {
+		return snapshot{kv.log, kv.index, kv.liveCount}, nil
+	}
+	stat, err := kv.root.Stat(logRecordsFilename)
+	if os.IsNotExist(err) {
+		return snapshot{}, nil
+	}
+	if err != nil {
+		return snapshot{kv.log, kv.index, kv.liveCount}, err
+	}
+	if kv.logSize == stat.Size() && kv.logMtime.Equal(stat.ModTime()) &&
+		kv.logStat != nil && os.SameFile(kv.logStat, stat) {
+		return snapshot{kv.log, kv.index, kv.liveCount}, nil
+	}
+	if stat.Size() == 0 {
+		return snapshot{kv.log, kv.index, kv.liveCount}, ErrLogCorrupt
+	}
+	logFile, err := kv.root.Open(logRecordsFilename)
+	if err != nil {
+		return snapshot{kv.log, kv.index, kv.liveCount}, err
+	}
+	defer logFile.Close()
+	var records logRecords
+	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
+		return snapshot{kv.log, kv.index, kv.liveCount}, ErrLogCorrupt
+	}
+	return buildSnapshot(records), nil
+}
+
+// setLog replaces the in-memory log and rebuilds the index and live count from it.
+func (kv *keyValues) setLog(records logRecords) {
+	snap := buildSnapshot(records)
+	kv.log = records
+	kv.index = snap.index
+	kv.liveCount = snap.liveCount
 }
 
 func (kv *keyValues) createWriteOnlyFile(name string) (*os.File, error) {
@@ -316,15 +366,6 @@ func (kv *keyValues) loadLogRecords() error {
 	)
 
 	return nil
-}
-
-// reloadForRead refreshes the in-memory log for the read path. The store lock is not taken:
-// mutations rewrite the log atomically, so a read sees either the old or the new log.
-// A failed reload is not reported: the snapshot is served instead.
-func (kv *keyValues) reloadForRead() {
-	if err := kv.loadLogRecords(); err != nil {
-		slog.Debug("kevlar: log reload failed, serving snapshot", "dir", kv.dir, "err", err)
-	}
 }
 
 // acquireStoreLock takes the in-process mutex and the inter-instance flock
@@ -450,7 +491,12 @@ func (kv *keyValues) quarantineLog() error {
 // Temp files and the quarantine file are skipped; the reconcile pass cleans up temp files
 // afterwards
 func (kv *keyValues) rebuildLog() (logRecords, error) {
-	entries, err := os.ReadDir(kv.dir)
+	dirFile, err := kv.root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
 		return nil, err
 	}
@@ -708,21 +754,29 @@ func (kv *keyValues) currentHash(key string) []byte {
 	return nil
 }
 
-func (kv *keyValues) Len() int {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
-	kv.reloadForRead()
-	return kv.liveCount
+// Len returns the number of live keys, or an error if the log cannot be read.
+func (kv *keyValues) Len() (int, error) {
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return 0, err
+	}
+	return snap.liveCount, nil
 }
 
-// Keys returns an iterator over the stored keys in sorted order.
-// The iterator is a snapshot taken under the mutex at call time, not a live view of the store.
-func (kv *keyValues) Keys() iter.Seq[string] {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
-	kv.reloadForRead()
-	keys := make([]string, 0, len(kv.index))
-	for key, rec := range kv.index {
+// Keys returns an iterator over the stored keys in sorted order, or an error if the log
+// cannot be read. The iterator is a snapshot taken under the mutex at call time, not a
+// live view of the store.
+func (kv *keyValues) Keys() (iter.Seq[string], error) {
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(snap.index))
+	for key, rec := range snap.index {
 		if rec.Mt != Cut {
 			keys = append(keys, key)
 		}
@@ -734,7 +788,7 @@ func (kv *keyValues) Keys() iter.Seq[string] {
 				return
 			}
 		}
-	}
+	}, nil
 }
 
 func (kv *keyValues) hasLocked(key string) bool {
@@ -742,15 +796,21 @@ func (kv *keyValues) hasLocked(key string) bool {
 	return ok && rec.Mt != Cut
 }
 
-func (kv *keyValues) Has(key string) bool {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+// Has reports whether the key is stored, or an error if the key is invalid or the log
+// cannot be read.
+func (kv *keyValues) Has(key string) (bool, error) {
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
 	key, err := kv.validateKey(key)
 	if err != nil {
-		return false
+		return false, err
 	}
-	kv.reloadForRead()
-	return kv.hasLocked(key)
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return false, err
+	}
+	rec, ok := snap.index[key]
+	return ok && rec.Mt != Cut, nil
 }
 
 // Get opens the value file for the key and returns a ReadCloser for it. The
@@ -760,19 +820,24 @@ func (kv *keyValues) Has(key string) bool {
 // The log is checked first: a key with no alive record — missing, or cut —
 // is ErrKeyNotFound even if the file remains on disk (e.g. after a crash
 // between the Cut steps). A file from a mid-flight Set is likewise not returned.
+// An unreadable log is returned as an error.
 func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 	key, err := kv.validateKey(key)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
 	if kv.closed {
 		return nil, ErrClosed
 	}
-	kv.reloadForRead()
-	if !kv.hasLocked(key) {
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return nil, err
+	}
+	rec, ok := snap.index[key]
+	if !ok || rec.Mt == Cut {
 		return nil, ErrKeyNotFound
 	}
 	rc, err := kv.root.Open(kv.valueFilename(key))
@@ -790,31 +855,32 @@ func (kv *keyValues) Get(key string) (io.ReadCloser, error) {
 // The hash is computed outside the store lock, so concurrent reads are not blocked.
 // It is not transactional: a concurrent Set on another instance may change the file mid-check.
 // Returns nil if they match, ErrKeyNotFound if the key is not stored, and ErrValueMismatch if
-// the file is missing or its hash differs.
+// the file is missing or its hash differs. An unreadable log is returned as an error.
 func (kv *keyValues) Verify(key string) error {
 	key, err := kv.validateKey(key)
 	if err != nil {
 		return err
 	}
 	start := time.Now()
-	kv.mtx.Lock()
+	kv.mtx.RLock()
 	if kv.closed {
-		kv.mtx.Unlock()
+		kv.mtx.RUnlock()
 		return ErrClosed
 	}
-	if err := kv.loadLogRecords(); err != nil {
-		kv.mtx.Unlock()
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		kv.mtx.RUnlock()
 		return err
 	}
 
-	record := kv.index[key]
+	record := snap.index[key]
 	if record == nil || record.Mt == Cut {
-		kv.mtx.Unlock()
+		kv.mtx.RUnlock()
 		return ErrKeyNotFound
 	}
 	// the hash is computed outside the lock, so concurrent reads are not blocked
 	rc, err := kv.root.Open(kv.valueFilename(key))
-	kv.mtx.Unlock()
+	kv.mtx.RUnlock()
 	if err != nil {
 		return ErrValueMismatch
 	}
@@ -951,42 +1017,49 @@ func (kv *keyValues) Cut(key string) error {
 }
 
 // Since returns the effective mutation type per key for records at or after ts, filtered by
-// the given mutation types. With no mutation types, all records are returned.
-// The last matching record wins, so the returned set is a snapshot of the effective state.
-func (kv *keyValues) Since(ts int64, mts ...MutationType) iter.Seq2[string, MutationType] {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
-	kv.reloadForRead()
+// the given mutation types, or an error if the log cannot be read. With no mutation types,
+// all records are returned. The last matching record wins, so the returned set is a snapshot
+// of the effective state.
+func (kv *keyValues) Since(ts int64, mts ...MutationType) (iter.Seq2[string, MutationType], error) {
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return nil, err
+	}
 	results := make(map[string]MutationType)
-	for _, lr := range kv.log {
+	for _, lr := range snap.log {
 		if lr.Ts >= ts && (len(mts) == 0 || slices.Contains(mts, lr.Mt)) {
 			results[lr.Id] = lr.Mt
 		}
 	}
-	return maps.All(results)
+	return maps.All(results), nil
 }
 
-// LogModTime returns the log timestamp of the last record for the key, or
-// UnknownModTime if the key has no records.
-func (kv *keyValues) LogModTime(key string) int64 {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+// LogModTime returns the log timestamp of the last record for the key, or UnknownModTime
+// if the key has no records, or an error if the key is invalid or the log cannot be read.
+func (kv *keyValues) LogModTime(key string) (int64, error) {
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
 	key, err := kv.validateKey(key)
 	if err != nil {
-		return UnknownModTime
+		return UnknownModTime, err
 	}
-	kv.reloadForRead()
-	if rec, ok := kv.index[key]; ok {
-		return rec.Ts
+	snap, err := kv.readSnapshotLocked()
+	if err != nil {
+		return UnknownModTime, err
 	}
-	return UnknownModTime
+	if rec, ok := snap.index[key]; ok {
+		return rec.Ts, nil
+	}
+	return UnknownModTime, nil
 }
 
 // FileModTime returns the value file's mtime in seconds, or UnknownModTime
 // (without an error) if the key has no value file.
 func (kv *keyValues) FileModTime(key string) (int64, error) {
-	kv.mtx.Lock()
-	defer kv.mtx.Unlock()
+	kv.mtx.RLock()
+	defer kv.mtx.RUnlock()
 	if kv.closed {
 		return UnknownModTime, ErrClosed
 	}

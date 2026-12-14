@@ -74,7 +74,6 @@ func mockKeyValues(t *testing.T) *keyValues {
 				Id: "1",
 			},
 		},
-		mtx: new(sync.Mutex),
 	}
 	// rebuild the index from the preloaded log
 	kv.setLog(kv.log)
@@ -179,7 +178,9 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 			for _, sk := range tt.set {
 				err = kv.Set(sk, strings.NewReader(sk))
 				errNil(t, err)
-				equalValues(t, kv.Has(sk), true)
+				has, err := kv.Has(sk)
+				errNil(t, err)
+				equalValues(t, has, true)
 			}
 
 			// Get: set keys are readable with their exact content,
@@ -203,7 +204,9 @@ func TestKeyValues_SetHasGetCut(t *testing.T) {
 			for _, ck := range tt.set {
 				err = kv.Cut(ck)
 				errNil(t, err)
-				equalValues(t, kv.Has(ck), false)
+				has, err := kv.Has(ck)
+				errNil(t, err)
+				equalValues(t, has, false)
 			}
 		})
 	}
@@ -266,7 +269,8 @@ func TestKeyValues_Since(t *testing.T) {
 	for ii, tt := range tests {
 		t.Run(strconv.Itoa(ii), func(t *testing.T) {
 
-			res := kv.Since(tt.since, tt.mts...)
+			res, err := kv.Since(tt.since, tt.mts...)
+			errNil(t, err)
 			isNil(t, res, false)
 
 			num := 0
@@ -292,18 +296,22 @@ func TestKeyValues_LogModTime(t *testing.T) {
 	errNil(t, kv.Set("test", strings.NewReader("test")))
 
 	// unknown keys report UnknownModTime
-	cmt := kv.LogModTime("1")
+	cmt, err := kv.LogModTime("1")
+	errNil(t, err)
 	int64Equal(t, cmt, UnknownModTime)
 
 	// known key reports a log timestamp not older than the Set above
-	cmt = kv.LogModTime("test")
+	cmt, err = kv.LogModTime("test")
+	errNil(t, err)
 	int64GreaterOrEqual(t, cmt, start)
 }
 
 func TestKeyValues_Len(t *testing.T) {
 	kv := mockKeyValues(t)
 	isNil(t, kv, false)
-	equalValues(t, kv.Len(), 2) // create 1; create 2; update 2; create 3; cut 1 = [2,3]
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 2) // create 1; create 2; update 2; create 3; cut 1 = [2,3]
 }
 
 func TestKeyValues_FileModTime(t *testing.T) {
@@ -396,7 +404,9 @@ func TestKeyValues_GoroutineSafe(t *testing.T) {
 	}
 	wg.Wait()
 
-	equalValues(t, kv.Len(), len(pfxs)*vals)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, len(pfxs)*vals)
 
 	for _, pfx := range pfxs {
 		wg.Add(1)
@@ -411,7 +421,9 @@ func TestKeyValues_GoroutineSafe(t *testing.T) {
 	}
 	wg.Wait()
 
-	equalValues(t, kv.Len(), 0)
+	n, err = kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 0)
 }
 
 func TestKeyValues_SetEmptyValue(t *testing.T) {
@@ -425,7 +437,9 @@ func TestKeyValues_SetEmptyValue(t *testing.T) {
 	err = kv.Set("1", new(bytes.Buffer))
 	errNil(t, err)
 
-	equalValues(t, kv.Len(), 1)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 
 	rc, err := kv.Get("1")
 	errNil(t, err)
@@ -483,19 +497,30 @@ func TestKeyValues_UnsafeKey_LogIntact(t *testing.T) {
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
-	equalValues(t, kv.Len(), 0)
-	equalValues(t, kv.Has("a b"), false)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 0)
+	has, err := kv.Has("a b")
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
+	equalValues(t, has, false)
 
 	err = kv.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
+	n, err = kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 
 	// refused Set leaves the log intact: reopen and read back
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
 	isNil(t, kv2, false)
-	equalValues(t, kv2.Len(), 1)
-	equalValues(t, kv2.Has("regular"), true)
+	n, err = kv2.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err = kv2.Has("regular")
+	errNil(t, err)
+	equalValues(t, has, true)
 	rc, err := kv2.Get("regular")
 	errNil(t, err)
 	isNil(t, rc, false)
@@ -528,8 +553,12 @@ func TestKeyValues_UnsafeKey_GetCut(t *testing.T) {
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
 	isNil(t, kv2, false)
-	equalValues(t, kv2.Len(), 1)
-	equalValues(t, kv2.Has("regular"), true)
+	n, err := kv2.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err := kv2.Has("regular")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_EmptyKey(t *testing.T) {
@@ -551,19 +580,30 @@ func TestKeyValues_EmptyKey(t *testing.T) {
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
 
-	equalValues(t, kv.Len(), 0)
-	equalValues(t, kv.Has(""), false)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 0)
+	has, err := kv.Has("")
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrKeyEmpty), true)
+	equalValues(t, has, false)
 
 	// refused attempts leave the log untouched: regular keys still work
 	err = kv.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
+	n, err = kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
 	isNil(t, kv2, false)
-	equalValues(t, kv2.Len(), 1)
-	equalValues(t, kv2.Has("regular"), true)
+	n, err = kv2.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err = kv2.Has("regular")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_UnsafeKey_Set(t *testing.T) {
@@ -583,8 +623,12 @@ func TestKeyValues_UnsafeKey_Set(t *testing.T) {
 			equalValues(t, errors.Is(err, ErrKeyUnsafe), true)
 
 			// refused Set leaves the log untouched
-			equalValues(t, kv.Len(), 0)
-			equalValues(t, kv.Has(key), false)
+			n, err := kv.Len()
+			errNil(t, err)
+			equalValues(t, n, 0)
+			has, err := kv.Has(key)
+			errNonNil(t, err)
+			equalValues(t, has, false)
 		})
 	}
 }
@@ -609,19 +653,30 @@ func TestKeyValues_ReservedKey(t *testing.T) {
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyReserved), true)
 
-	equalValues(t, kv.Len(), 0)
-	equalValues(t, kv.Has("_log"), false)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 0)
+	has, err := kv.Has("_log")
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrKeyReserved), true)
+	equalValues(t, has, false)
 
 	// refused attempts leave the log intact: regular keys still work
 	err = kv.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
+	n, err = kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
 	isNil(t, kv2, false)
-	equalValues(t, kv2.Len(), 1)
-	equalValues(t, kv2.Has("regular"), true)
+	n, err = kv2.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err = kv2.Has("regular")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_YouTubeKey(t *testing.T) {
@@ -635,7 +690,9 @@ func TestKeyValues_YouTubeKey(t *testing.T) {
 	for _, key := range keys {
 		err = kv.Set(key, strings.NewReader("content-"+key))
 		errNil(t, err)
-		equalValues(t, kv.Has(key), true)
+		has, err := kv.Has(key)
+		errNil(t, err)
+		equalValues(t, has, true)
 
 		rc, err := kv.Get(key)
 		errNil(t, err)
@@ -648,9 +705,13 @@ func TestKeyValues_YouTubeKey(t *testing.T) {
 	// reopen and read back
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
-	equalValues(t, kv2.Len(), len(keys))
+	n, err := kv2.Len()
+	errNil(t, err)
+	equalValues(t, n, len(keys))
 	for _, key := range keys {
-		equalValues(t, kv2.Has(key), true)
+		has, err := kv2.Has(key)
+		errNil(t, err)
+		equalValues(t, has, true)
 	}
 }
 
@@ -716,9 +777,15 @@ func TestKeyValues_TwoInstancesSameDir(t *testing.T) {
 	kv3, err := New(dir, GobExt)
 	isNil(t, kv3, false)
 	errNil(t, err)
-	equalValues(t, kv3.Len(), 2)
-	equalValues(t, kv3.Has("x"), true)
-	equalValues(t, kv3.Has("y"), true)
+	n, err := kv3.Len()
+	errNil(t, err)
+	equalValues(t, n, 2)
+	has, err := kv3.Has("x")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv3.Has("y")
+	errNil(t, err)
+	equalValues(t, has, true)
 
 	// both instances can keep writing their own keys in any order
 	err = kv1.Set("z", strings.NewReader("from kv1 again"))
@@ -729,11 +796,21 @@ func TestKeyValues_TwoInstancesSameDir(t *testing.T) {
 	kv4, err := New(dir, GobExt)
 	isNil(t, kv4, false)
 	errNil(t, err)
-	equalValues(t, kv4.Len(), 4)
-	equalValues(t, kv4.Has("x"), true)
-	equalValues(t, kv4.Has("y"), true)
-	equalValues(t, kv4.Has("z"), true)
-	equalValues(t, kv4.Has("w"), true)
+	n, err = kv4.Len()
+	errNil(t, err)
+	equalValues(t, n, 4)
+	has, err = kv4.Has("x")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv4.Has("y")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv4.Has("z")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv4.Has("w")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_StartupReconcile(t *testing.T) {
@@ -778,7 +855,9 @@ func TestKeyValues_StartupReconcile(t *testing.T) {
 	errNil(t, err)
 	_, err = os.Stat(filepath.Join(dir, "user.new"))
 	errNil(t, err)
-	equalValues(t, kv2.Has("regular"), true)
+	has, err := kv2.Has("regular")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_Verify(t *testing.T) {
@@ -828,7 +907,9 @@ func TestKeyValues_NilReader(t *testing.T) {
 	// refused attempts leave the log untouched: regular keys still work
 	err = kv.Set("regular", strings.NewReader("regular"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 }
 
 func TestKeyValues_GetNotFound(t *testing.T) {
@@ -892,8 +973,12 @@ func TestKeyValues_Close(t *testing.T) {
 	equalValues(t, errors.Is(err, ErrClosed), true)
 
 	// in-memory reads still work
-	equalValues(t, kv.Len(), 1)
-	equalValues(t, kv.Has("k"), true)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err := kv.Has("k")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 func TestKeyValues_KeyTooLong(t *testing.T) {
@@ -905,13 +990,17 @@ func TestKeyValues_KeyTooLong(t *testing.T) {
 	longKey := strings.Repeat("a", 128)
 	err = kv.Set(longKey, strings.NewReader("ok"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 
 	tooLong := strings.Repeat("a", 129)
 	err = kv.Set(tooLong, strings.NewReader("too long"))
 	errNonNil(t, err)
 	equalValues(t, errors.Is(err, ErrKeyTooLong), true)
-	equalValues(t, kv.Len(), 1)
+	n, err = kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 }
 
 func TestKeyValues_EmptyLogRepair(t *testing.T) {
@@ -940,7 +1029,9 @@ func TestKeyValues_EmptyLogRepair(t *testing.T) {
 	kv3, err := Repair(dir, GobExt)
 	isNil(t, kv3, false)
 	errNil(t, err)
-	equalValues(t, kv3.Len(), 1)
+	n, err := kv3.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
 	err = kv3.Verify("a")
 	errNil(t, err)
 	err = kv3.Close()
@@ -977,9 +1068,15 @@ func TestKeyValues_Repair(t *testing.T) {
 	kv3, err := Repair(dir, GobExt)
 	isNil(t, kv3, false)
 	errNil(t, err)
-	equalValues(t, kv3.Len(), 2)
-	equalValues(t, kv3.Has("a"), true)
-	equalValues(t, kv3.Has("b"), true)
+	n, err := kv3.Len()
+	errNil(t, err)
+	equalValues(t, n, 2)
+	has, err := kv3.Has("a")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv3.Has("b")
+	errNil(t, err)
+	equalValues(t, has, true)
 	// hashes are rebuilt from content, so Verify passes
 	err = kv3.Verify("a")
 	errNil(t, err)
@@ -994,7 +1091,9 @@ func TestKeyValues_Repair(t *testing.T) {
 	// after repair the store reopens cleanly
 	kv4, err := New(dir, GobExt)
 	errNil(t, err)
-	equalValues(t, kv4.Len(), 2)
+	n, err = kv4.Len()
+	errNil(t, err)
+	equalValues(t, n, 2)
 	err = kv4.Close()
 	errNil(t, err)
 }
@@ -1008,9 +1107,15 @@ func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 	// "ABC" and "abc" are different keys
 	err = kv.Set("ABC", strings.NewReader("one"))
 	errNil(t, err)
-	equalValues(t, kv.Len(), 1)
-	equalValues(t, kv.Has("ABC"), true)
-	equalValues(t, kv.Has("abc"), false)
+	n, err := kv.Len()
+	errNil(t, err)
+	equalValues(t, n, 1)
+	has, err := kv.Has("ABC")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv.Has("abc")
+	errNil(t, err)
+	equalValues(t, has, false)
 
 	rc, err := kv.Get("ABC")
 	errNil(t, err)
@@ -1022,8 +1127,12 @@ func TestKeyValues_KeyCaseSensitive(t *testing.T) {
 	// the stored key is the exact form: reopen and read back
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
-	equalValues(t, kv2.Has("ABC"), true)
-	equalValues(t, kv2.Has("abc"), false)
+	has, err = kv2.Has("ABC")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv2.Has("abc")
+	errNil(t, err)
+	equalValues(t, has, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,7 +1180,9 @@ func TestKeyValues_LogIdentityInode(t *testing.T) {
 
 	// a second instance caches the log
 	kv2 := newKeyValues(t, dir, GobExt)
-	equalValues(t, kv2.Has("key"), true)
+	has, err := kv2.Has("key")
+	errNil(t, err)
+	equalValues(t, has, true)
 
 	// instance 1 rewrites the log again with the same size
 	err = kv1.Set("key", strings.NewReader("ccc"))
@@ -1089,8 +1200,12 @@ func TestKeyValues_LogIdentityInode(t *testing.T) {
 
 	// a fresh instance must see the correct hash for "key"
 	kv3 := newKeyValues(t, dir, GobExt)
-	equalValues(t, kv3.Has("key"), true)
-	equalValues(t, kv3.Has("other"), true)
+	has, err = kv3.Has("key")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = kv3.Has("other")
+	errNil(t, err)
+	equalValues(t, has, true)
 	err = kv3.Verify("key")
 	errNil(t, err)
 }
@@ -1209,8 +1324,10 @@ func TestKeyValues_KeysSorted(t *testing.T) {
 	errNil(t, kv.Set("a", strings.NewReader("a")))
 	errNil(t, kv.Set("c", strings.NewReader("c")))
 
+	seq, err := kv.Keys()
+	errNil(t, err)
 	var keys []string
-	for key := range kv.Keys() {
+	for key := range seq {
 		keys = append(keys, key)
 	}
 	equalValues(t, strings.Join(keys, ","), "a,b,c")
@@ -1224,8 +1341,10 @@ func TestKeyValues_SinceNoMutationTypes(t *testing.T) {
 	errNil(t, kv.Set("a", strings.NewReader("a")))
 	errNil(t, kv.Set("b", strings.NewReader("b")))
 
+	res, err := kv.Since(0)
+	errNil(t, err)
 	var got []string
-	for key, _ := range kv.Since(0) {
+	for key, _ := range res {
 		got = append(got, key)
 	}
 	sort.Strings(got)
@@ -1265,12 +1384,16 @@ func TestKeyValues_StaleReadsAcrossInstances(t *testing.T) {
 	// a second instance opens the log — it sees "key"
 	kv2, err := New(dir, GobExt)
 	errNil(t, err)
-	equalValues(t, kv2.Has("key"), true)
+	has, err := kv2.Has("key")
+	errNil(t, err)
+	equalValues(t, has, true)
 
 	// instance 1 adds a new key; instance 2 must see it
 	err = kv1.Set("newkey", strings.NewReader("new"))
 	errNil(t, err)
-	equalValues(t, kv2.Has("newkey"), true)
+	has, err = kv2.Has("newkey")
+	errNil(t, err)
+	equalValues(t, has, true)
 }
 
 // TestKeyValues_DedupMissingFile — plan item 12 (decision)
