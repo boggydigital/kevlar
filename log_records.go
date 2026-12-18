@@ -13,6 +13,7 @@ type logRecord struct {
 	Ts   int64
 	Mt   MutationType
 	Hash []byte
+	Size int64
 }
 
 type logRecords []*logRecord

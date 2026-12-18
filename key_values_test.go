@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -816,8 +817,9 @@ func TestStore_StartupReconcile(t *testing.T) {
 
 	// a crashed Set leaves an orphan value file (no log record); a crashed
 	// write leaves a ".new" temp file; the store owns the directory, so
-	// ext-suffixed files with no alive record are deleted, while files that
-	// don't look like store files are left alone
+	// ext-suffixed files with no alive record are adopted (an interrupted
+	// create) or deleted (an interrupted cut), while files that don't look
+	// like store files are left alone
 	st, err := New(dir, GobExt)
 	isNil(t, st, false)
 	errNil(t, err)
@@ -827,6 +829,14 @@ func TestStore_StartupReconcile(t *testing.T) {
 
 	// simulate a crashed Set: value file with no log record
 	err = os.WriteFile(filepath.Join(dir, "orphan.gob"), []byte("orphan"), 0644)
+	errNil(t, err)
+	// a crashed Set writes the file after the last log write, so the file is
+	// newer than the log — set the mtime explicitly to keep the test robust
+	// on filesystems with coarse timestamps
+	logStat, err := os.Stat(filepath.Join(dir, logRecordsFilename))
+	errNil(t, err)
+	newer := logStat.ModTime().Add(time.Second)
+	err = os.Chtimes(filepath.Join(dir, "orphan.gob"), newer, newer)
 	errNil(t, err)
 	// simulate a crashed write: temp file
 	err = os.WriteFile(filepath.Join(dir, "regular.gob.new"), []byte("partial"), 0644)
@@ -842,9 +852,7 @@ func TestStore_StartupReconcile(t *testing.T) {
 	isNil(t, st2, false)
 	errNil(t, err)
 
-	// orphan and temp files are gone; the regular key and user data survive
-	_, err = os.Stat(filepath.Join(dir, "orphan.gob"))
-	errNonNil(t, err)
+	// the temp file is gone; the regular key and user data survive
 	_, err = os.Stat(filepath.Join(dir, "regular.gob.new"))
 	errNonNil(t, err)
 	_, err = os.Stat(filepath.Join(dir, "regular.gob"))
@@ -856,6 +864,20 @@ func TestStore_StartupReconcile(t *testing.T) {
 	has, err := st2.Has("regular")
 	errNil(t, err)
 	equalValues(t, has, true)
+
+	// the orphan is adopted: an interrupted create leaves the value file
+	// newer than the log, so it is reconciled with a Create record
+	_, err = os.Stat(filepath.Join(dir, "orphan.gob"))
+	errNil(t, err)
+	has, err = st2.Has("orphan")
+	errNil(t, err)
+	equalValues(t, has, true)
+	rc, err := st2.Get("orphan")
+	errNil(t, err)
+	data, err := io.ReadAll(rc)
+	errNil(t, err)
+	errNil(t, rc.Close())
+	equalValues(t, string(data), "orphan")
 }
 
 func TestStore_Verify(t *testing.T) {
@@ -1397,7 +1419,8 @@ func TestStore_StaleReadsAcrossInstances(t *testing.T) {
 // TestStore_DedupMissingFile — plan item 12 (decision)
 // Dedup must not skip a rewrite when the value file is gone: a crashed Set
 // can leave the log record in place with the file missing.
-// Decision pending: dedup checks file exists+size (lean) vs reconcile hashes.
+// Dedup checks the file exists and its size against the recorded size; reconcile
+// hashes files that are newer than the log or size-mismatched.
 func TestStore_DedupMissingFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	st := newStore(t, dir, GobExt)
@@ -1599,5 +1622,182 @@ func TestStore_ModelRandomOps(t *testing.T) {
 		has, err := st2.Has(key)
 		errNil(t, err)
 		equalValues(t, has, false)
+	}
+}
+
+// newFlakyStore builds a Store with the given fs, mirroring open()'s setup.
+// The store is not opened (no loadLogRecords/reconcile); the caller drives it.
+func newFlakyStore(t *testing.T, dir string, build func(root *os.Root) fsys) *Store {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	errNil(t, err)
+	t.Cleanup(func() { root.Close() })
+	lockFile, err := root.OpenFile(lockFilename, os.O_CREATE|os.O_RDWR, 0600)
+	errNil(t, err)
+	t.Cleanup(func() { lockFile.Close() })
+	return &Store{
+		dir:      dir,
+		ext:      GobExt,
+		fs:       build(root),
+		lockFile: lockFile,
+	}
+}
+
+// TestStore_FailInjection — plan item 4 (decision)
+// A failing rename must surface as an error and leave the store consistent:
+// no record, no value file.
+func TestStore_FailInjection(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+		return &flakyFsys{
+			inner: &rootFsys{root: root},
+			mode:  "fail",
+			kind:  "rename",
+			at:    1,
+			err:   syscall.ENOSPC,
+		}
+	})
+	err := st.Set("key", strings.NewReader("content"))
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, syscall.ENOSPC), true)
+
+	// the store is consistent after the failure: no record, no file
+	st2, err := New(dir, GobExt)
+	errNil(t, err)
+	n, err := st2.Len()
+	errNil(t, err)
+	equalValues(t, n, 0)
+	has, err := st2.Has("key")
+	errNil(t, err)
+	equalValues(t, has, false)
+	err = st2.Close()
+	errNil(t, err)
+}
+
+// TestStore_CrashSet — plan item 4 (decision)
+// Crash at every operation of the second Set (before and after executing it),
+// then reopen with the real fs and check the invariants: every live record's
+// file exists and verifies, and no temp files remain.
+func TestStore_CrashSet(t *testing.T) {
+	for crashAt := 1; crashAt <= 12; crashAt++ {
+		for _, crashAfter := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash@%d-after=%t", crashAt, crashAfter), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), testDir)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+
+				// first Set: must succeed
+				st0, err := New(dir, GobExt)
+				errNil(t, err)
+				err = st0.Set("key", strings.NewReader("aaa"))
+				errNil(t, err)
+				err = st0.Close()
+				errNil(t, err)
+
+				// second Set: crash at the given operation
+				st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+					return &flakyFsys{
+						inner:      &rootFsys{root: root},
+						mode:       "crash",
+						at:         crashAt,
+						crashAfter: crashAfter,
+					}
+				})
+
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							equalValues(t, r == errCrash, true)
+						}
+					}()
+					err := st.Set("key", strings.NewReader("bbb"))
+					errNil(t, err)
+				}()
+
+				// reopen with the real fs and check the invariants
+				st2, err := New(dir, GobExt)
+				errNil(t, err)
+				defer st2.Close()
+
+				n, err := st2.Len()
+				errNil(t, err)
+				keys, err := st2.Keys()
+				errNil(t, err)
+				live := 0
+				for key := range keys {
+					live++
+					err := st2.Verify(key)
+					errNil(t, err)
+				}
+				equalValues(t, n, live)
+
+				// no temp files remain
+				entries, err := st2.fs.ReadDir()
+				errNil(t, err)
+				for _, e := range entries {
+					name := e.Name()
+					if strings.HasSuffix(name, newExt) {
+						t.Errorf("temp file left behind: %s", name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestStore_CrashCreate — plan item 3 (decision)
+// Crash during the first Set (a new key) between the value rename and the log
+// write: the reopened store must adopt the file with a Create record.
+func TestStore_CrashCreate(t *testing.T) {
+	for crashAt := 1; crashAt <= 12; crashAt++ {
+		for _, crashAfter := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash@%d-after=%t", crashAt, crashAfter), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), testDir)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+
+				st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+					return &flakyFsys{
+						inner:      &rootFsys{root: root},
+						mode:       "crash",
+						at:         crashAt,
+						crashAfter: crashAfter,
+					}
+				})
+
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							equalValues(t, r == errCrash, true)
+						}
+					}()
+					err := st.Set("key", strings.NewReader("content"))
+					errNil(t, err)
+				}()
+
+				// reopen with the real fs and check the invariants
+				st2, err := New(dir, GobExt)
+				errNil(t, err)
+				defer st2.Close()
+
+				has, err := st2.Has("key")
+				errNil(t, err)
+				if has {
+					err = st2.Verify("key")
+					errNil(t, err)
+					rc, err := st2.Get("key")
+					errNil(t, err)
+					data, err := io.ReadAll(rc)
+					errNil(t, err)
+					errNil(t, rc.Close())
+					equalValues(t, string(data), "content")
+				}
+			})
+		}
 	}
 }

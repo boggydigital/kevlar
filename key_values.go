@@ -81,9 +81,11 @@ func validateExt(ext string) error {
 }
 
 // open connects to the store at dir and returns a healthy instance. The store owns the
-// directory: it removes files with no alive log record (orphan value files from a crashed
-// Set) and temp files left behind by interrupted writes, so backups and other data should
-// live outside the store directory.
+// directory: it removes temp files left behind by interrupted writes and repairs the log
+// against the value files — a value file newer than the log is an interrupted Set and is
+// adopted, an orphan older than the log is an interrupted Cut and is deleted, and a live
+// record whose file is gone is dropped. Backups and other data should live outside the
+// store directory.
 //
 // If repair is true and the log is corrupt, the corrupt log is quarantined and the log is
 // rebuilt from the surviving value files before the instance is returned; a healthy log is a
@@ -176,9 +178,11 @@ func open(dir, ext string, repair bool) (*Store, error) {
 
 // New connects a new local key value storage at the specified directory and will use the
 // specified extension for the value files.
-// The store owns the directory: at startup it removes files with no alive log record (orphan
-// value files from a crashed Set) and temp files left behind by interrupted writes, so
-// backups and other data should live outside the store directory.
+// The store owns the directory: at startup it removes temp files left behind by interrupted
+// writes and repairs the log against the value files — a value file newer than the log is an
+// interrupted Set and is adopted, an orphan older than the log is an interrupted Cut and is
+// deleted, and a live record whose file is gone is dropped. Backups and other data should
+// live outside the store directory.
 //
 // The extension must start with a dot, contain no path separators, and not be a name the
 // store uses itself (.new, .lock, .corrupt).
@@ -400,21 +404,60 @@ func (st *Store) releaseStoreLock() {
 	st.mtx.Unlock()
 }
 
-// reconcile cleans up files left behind by interrupted operations:
-// - ".new" temp files this store creates (value temp files and the log temp file) from a crashed write
-// - value files with no alive log record (a crashed Set wrote the value, but never wrote the log record)
-// The store owns the directory: files with no alive record are deleted here.
-// Backups and other data should live outside the store directory
+// mtimeTolerance is the small window in which a value file's mtime is treated
+// as doubtful: the clock may not move forward reliably, so a file whose mtime
+// is not clearly older than the log is rehashed rather than trusted.
+const mtimeTolerance = time.Millisecond
+
+// hashFile returns the SHA-256 of the file's contents.
+func (st *Store) hashFile(name string) ([]byte, error) {
+	f, err := st.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return nil, err
+	}
+	return hash.Sum(nil), nil
+}
+
+// reconcile repairs the store after an interrupted mutation.
+// A value file must not be newer than the log: an interrupted Set renames the
+// file before writing the log, so a file newer than the log is a renamed value
+// whose log write never happened. Such files are rehashed and adopted.
+// Orphans from an interrupted Cut are older than the log and are deleted.
+// Stale records (a live record whose file is gone) are dropped.
 func (st *Store) reconcile() error {
 	entries, err := st.fs.ReadDir()
 	if err != nil {
 		return err
 	}
 
-	owned := make(map[string]bool)
+	logStat, err := st.fs.Stat(logRecordsFilename)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var logMtime time.Time
+	if err == nil {
+		logMtime = logStat.ModTime()
+	}
+
+	// stale records: a live record whose file is gone claims a value that does
+	// not exist — the record must go
+	var stale []string
 	for key, rec := range st.index {
-		if rec.Mt != Cut {
-			owned[st.valueFilename(key)] = true
+		if rec.Mt == Cut {
+			continue
+		}
+		if _, err := st.fs.Stat(st.valueFilename(key)); err != nil {
+			stale = append(stale, key)
+		}
+	}
+	for _, key := range stale {
+		if err := st.cutLogRecord(key); err != nil {
+			return err
 		}
 	}
 
@@ -437,11 +480,52 @@ func (st *Store) reconcile() error {
 			}
 			continue
 		}
-		if st.ext != "" && strings.HasSuffix(name, st.ext) && !owned[name] {
-			if err := st.fs.Remove(name); err != nil {
+		if st.ext == "" || !strings.HasSuffix(name, st.ext) {
+			continue
+		}
+		key := strings.TrimSuffix(name, st.ext)
+		stat, err := st.fs.Stat(name)
+		if err != nil {
+			continue
+		}
+		rec, ok := st.index[key]
+		if !ok || rec.Mt == Cut {
+			// orphan: no live record — an interrupted create (newer than the
+			// log) is adopted; an interrupted cut (older) is deleted
+			if logMtime.IsZero() || !stat.ModTime().After(logMtime) {
+				if err := st.fs.Remove(name); err != nil {
+					return err
+				}
+				deleted = append(deleted, name)
+				continue
+			}
+			hash, err := st.hashFile(name)
+			if err != nil {
 				return err
 			}
-			deleted = append(deleted, name)
+			if err := st.createLogRecord(key, hash, stat.Size()); err != nil {
+				return err
+			}
+			continue
+		}
+		// live record — suspect if newer than the log or size mismatch
+		suspect := !logMtime.IsZero() && !stat.ModTime().Before(logMtime.Add(-mtimeTolerance))
+		if rec.Size > 0 && stat.Size() != rec.Size {
+			suspect = true
+		}
+		if !suspect {
+			continue
+		}
+		hash, err := st.hashFile(name)
+		if err != nil {
+			return err
+		}
+		if slices.Equal(hash, rec.Hash) {
+			continue
+		}
+		// the log write never happened (or the record is stale) — adopt the file
+		if err := st.updateLogRecord(key, hash, stat.Size()); err != nil {
+			return err
 		}
 	}
 	if len(deleted) > 0 {
@@ -602,16 +686,21 @@ func (st *Store) moveIntoPlace(newName, name string) error {
 	return st.syncDir()
 }
 
-// valueFileIntact reports whether the value file exists and holds exactly the payload size.
+// valueFileIntact reports whether the value file exists and its size matches
+// the recorded size (the size of the last successful write), falling back to
+// the payload size for records written before the size field existed.
 // The log hash is the cheap dedup signal, but the file may be missing or altered behind the
 // store's back; a missing file or a size mismatch means the payload must be rewritten.
 // A same-size alteration is Verify's job, not dedup's cheap size check.
-func (st *Store) valueFileIntact(key string, size int64) bool {
+func (st *Store) valueFileIntact(key string, recordedSize, payloadSize int64) bool {
 	stat, err := st.fs.Stat(st.valueFilename(key))
 	if err != nil {
 		return false
 	}
-	return stat.Size() == size
+	if recordedSize > 0 {
+		return stat.Size() == recordedSize
+	}
+	return stat.Size() == payloadSize
 }
 
 func (st *Store) syncDir() error {
@@ -619,12 +708,13 @@ func (st *Store) syncDir() error {
 }
 
 // createLogRecord appends a new Create log record
-func (st *Store) createLogRecord(key string, hash []byte) error {
+func (st *Store) createLogRecord(key string, hash []byte, size int64) error {
 	rec := &logRecord{
 		Id:   key,
 		Ts:   timeNow(),
 		Mt:   Create,
 		Hash: hash,
+		Size: size,
 	}
 
 	// build a new log rather than appending in place, so a failed write
@@ -641,7 +731,7 @@ func (st *Store) createLogRecord(key string, hash []byte) error {
 
 // updateLogRecord removes all existing log records of type Update and
 // appends a new Update log record
-func (st *Store) updateLogRecord(key string, hash []byte) error {
+func (st *Store) updateLogRecord(key string, hash []byte, size int64) error {
 	// build a new log rather than mutating st.log in place, so a failed
 	// write leaves st.log untouched (disk and memory stay consistent)
 	compactedLogRecords := make(logRecords, 0, len(st.log))
@@ -657,6 +747,7 @@ func (st *Store) updateLogRecord(key string, hash []byte) error {
 		Ts:   timeNow(),
 		Mt:   Update,
 		Hash: hash,
+		Size: size,
 	}
 	compactedLogRecords = append(compactedLogRecords, updLr)
 
@@ -932,8 +1023,12 @@ func (st *Store) Set(key string, reader io.Reader) error {
 
 	hashBytes := hash.Sum(nil)
 	currentHash := st.currentHash(key)
+	var recordedSize int64
+	if rec, ok := st.index[key]; ok {
+		recordedSize = rec.Size
+	}
 
-	if slices.Equal(hashBytes, currentHash) && st.valueFileIntact(key, size) {
+	if slices.Equal(hashBytes, currentHash) && st.valueFileIntact(key, recordedSize, size) {
 		// the payload matches the log hash and the value file is intact:
 		// discard the temp file and skip the write
 		st.fs.Remove(newName)
@@ -947,9 +1042,9 @@ func (st *Store) Set(key string, reader io.Reader) error {
 
 	switch st.hasLocked(key) {
 	case true:
-		err = st.updateLogRecord(key, hashBytes)
+		err = st.updateLogRecord(key, hashBytes, size)
 	default:
-		err = st.createLogRecord(key, hashBytes)
+		err = st.createLogRecord(key, hashBytes, size)
 	}
 	if err != nil {
 		return err
