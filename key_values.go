@@ -5,8 +5,10 @@ package kevlar
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"io"
 	"iter"
@@ -53,7 +55,7 @@ type Store struct {
 	lockFile *os.File
 	snap     atomic.Pointer[snapshot]
 	mtx      sync.RWMutex
-	closed   bool
+	closed   atomic.Bool
 }
 
 // validateExt rejects extensions that would break the store's filename mapping:
@@ -272,7 +274,7 @@ func identityMatches(a, b os.FileInfo) bool {
 // A missing log serves an empty snapshot; any other failure serves the published snapshot.
 // A closed store serves the published snapshot without touching the disk.
 func (st *Store) readSnapshotLocked() (snapshot, error) {
-	if st.closed {
+	if st.closed.Load() {
 		return st.snapshot(), nil
 	}
 	stat, err := st.fs.Stat(logRecordsFilename)
@@ -393,9 +395,9 @@ func (st *Store) loadLogRecords() error {
 }
 
 // acquireStoreLock takes the in-process mutex and the inter-instance flock
-// for the store directory. The lock is held only for the duration of a
-// mutation, so two instances on the same dir cannot interleave mutations
-// and clobber each other's in-memory logs.
+// for the store directory. The lock is held only for the commit, so two
+// instances on the same dir cannot interleave commits and clobber each other's
+// in-memory logs.
 // Caller must not hold st.mtx before calling this
 //
 // The lock is taken non-blocking: if another instance holds the flock, this
@@ -407,7 +409,7 @@ func (st *Store) loadLogRecords() error {
 // concurrent mutation.
 func (st *Store) acquireStoreLock() error {
 	st.mtx.Lock()
-	if st.closed {
+	if st.closed.Load() {
 		st.mtx.Unlock()
 		return ErrClosed
 	}
@@ -927,7 +929,7 @@ func (st *Store) Get(key string) (io.ReadCloser, error) {
 	start := time.Now()
 	st.mtx.RLock()
 	defer st.mtx.RUnlock()
-	if st.closed {
+	if st.closed.Load() {
 		return nil, ErrClosed
 	}
 	snap, err := st.readSnapshotLocked()
@@ -961,7 +963,7 @@ func (st *Store) Verify(key string) error {
 	}
 	start := time.Now()
 	st.mtx.RLock()
-	if st.closed {
+	if st.closed.Load() {
 		st.mtx.RUnlock()
 		return ErrClosed
 	}
@@ -997,12 +999,14 @@ func (st *Store) Verify(key string) error {
 
 // Set writes the value to storage if the value has changed since the last time it was written.
 // This is validated with a SHA-256 hash that is stored in the log.
-// The payload is streamed to a temp file while it is hashed; the temp file is moved
-// into place only if the value changed, so large values are not buffered in memory.
+// The payload is streamed to a temp file while it is hashed, outside the store lock:
+// a large payload does not block other instances. The temp file is moved into place only
+// if the value actually changed, so large values are not buffered in memory.
 //
-// If another instance holds the store lock, Set returns ErrStoreLocked immediately —
-// the payload is not written and no log record is written. Retry with backoff or
-// handle the error.
+// If the store is closed, Set returns ErrClosed before streaming. If another instance holds
+// the store lock, Set returns ErrStoreLocked immediately — the payload has already been
+// streamed to a temp file, but nothing is moved into place and no log record is written; the
+// temp file is reclaimed by the startup reconcile pass. Retry with backoff or handle the error.
 func (st *Store) Set(key string, reader io.Reader) error {
 	key, err := st.validateKey(key)
 	if err != nil {
@@ -1011,19 +1015,19 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if reader == nil {
 		return ErrNilReader
 	}
+	if st.closed.Load() {
+		return ErrClosed
+	}
 	start := time.Now()
-	if err := st.acquireStoreLock(); err != nil {
-		return err
-	}
-	defer st.releaseStoreLock()
-	// reload the log so concurrent instances on the same dir don't clobber each other's records
-	if err := st.loadLogRecords(); err != nil {
-		return err
-	}
 
-	// stream the payload to a temp file while hashing it; the temp file is
-	// moved into place only if the value actually changed
-	newName := st.valueFilename(key) + newExt
+	// phase 1: stream the payload to a unique temp file while hashing it, outside
+	// the lock — the temp file is unique per in-flight write so concurrent Sets of
+	// the same key do not race on it
+	unique := make([]byte, 8)
+	if _, err := rand.Read(unique); err != nil {
+		return err
+	}
+	newName := key + "." + hex.EncodeToString(unique) + st.ext + newExt
 	newFile, err := st.createWriteOnlyFile(newName)
 	if err != nil {
 		return err
@@ -1041,8 +1045,18 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if err = newFile.Close(); err != nil {
 		return err
 	}
-
 	hashBytes := hash.Sum(nil)
+
+	// phase 2: commit under the lock — reload the log so concurrent instances on the
+	// same dir don't clobber each other's records
+	if err := st.acquireStoreLock(); err != nil {
+		return err
+	}
+	defer st.releaseStoreLock()
+	if err := st.loadLogRecords(); err != nil {
+		return err
+	}
+
 	currentHash := st.currentHash(key)
 	var recordedSize int64
 	if rec, ok := (st.snapshot()).index[key]; ok {
@@ -1162,7 +1176,7 @@ func (st *Store) LogModTime(key string) (int64, error) {
 func (st *Store) FileModTime(key string) (int64, error) {
 	st.mtx.RLock()
 	defer st.mtx.RUnlock()
-	if st.closed {
+	if st.closed.Load() {
 		return UnknownModTime, ErrClosed
 	}
 	key, err := st.validateKey(key)
@@ -1184,10 +1198,10 @@ func (st *Store) FileModTime(key string) (int64, error) {
 func (st *Store) Close() error {
 	st.mtx.Lock()
 	defer st.mtx.Unlock()
-	if st.closed {
+	if st.closed.Load() {
 		return nil
 	}
-	st.closed = true
+	st.closed.Store(true)
 	// best-effort: close both even on error
 	err := st.lockFile.Close()
 	if rerr := st.fs.Close(); err == nil {
