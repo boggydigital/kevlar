@@ -48,7 +48,7 @@ const keyCharLimit = 128
 type Store struct {
 	dir       string
 	ext       string
-	root      *os.Root
+	fs        fsys
 	lockFile  *os.File
 	log       logRecords
 	index     map[string]*logRecord
@@ -117,7 +117,7 @@ func open(dir, ext string, repair bool) (*Store, error) {
 	st := &Store{
 		dir:      dir,
 		ext:      ext,
-		root:     root,
+		fs:       &rootFsys{root: root},
 		lockFile: lockFile,
 	}
 
@@ -260,7 +260,7 @@ func (st *Store) readSnapshotLocked() (snapshot, error) {
 	if st.closed {
 		return snapshot{st.log, st.index, st.liveCount}, nil
 	}
-	stat, err := st.root.Stat(logRecordsFilename)
+	stat, err := st.fs.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
 		return snapshot{}, nil
 	}
@@ -274,7 +274,7 @@ func (st *Store) readSnapshotLocked() (snapshot, error) {
 	if stat.Size() == 0 {
 		return snapshot{st.log, st.index, st.liveCount}, ErrLogCorrupt
 	}
-	logFile, err := st.root.Open(logRecordsFilename)
+	logFile, err := st.fs.Open(logRecordsFilename)
 	if err != nil {
 		return snapshot{st.log, st.index, st.liveCount}, err
 	}
@@ -294,7 +294,7 @@ func (st *Store) setLog(records logRecords) {
 	st.liveCount = snap.liveCount
 }
 
-func (st *Store) createWriteOnlyFile(name string) (*os.File, error) {
+func (st *Store) createWriteOnlyFile(name string) (file, error) {
 	// not using O_EXCL intentionally here (meaning new file will be created even if the old exists)
 	// existing file presence would indicate an incomplete write (crash) during previous operation
 	// which among other things would mean:
@@ -302,7 +302,7 @@ func (st *Store) createWriteOnlyFile(name string) (*os.File, error) {
 	// - it's unclear what state existing file is, so it's not worth trying to salvage it
 	// - instead we're just ignoring it to avoid blocking (hopefully) good operations
 	// O_TRUNC is required: a leftover file must not leave trailing bytes behind the new content
-	return st.root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	return st.fs.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 }
 
 func sha256Bytes(reader io.Reader) ([]byte, error) {
@@ -321,7 +321,7 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 // st.log stays authoritative and the caller avoids a full read+decode
 func (st *Store) loadLogRecords() error {
 
-	stat, err := st.root.Stat(logRecordsFilename)
+	stat, err := st.fs.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
 		st.setLog(nil)
 		st.logSize, st.logMtime = 0, time.Time{}
@@ -343,7 +343,7 @@ func (st *Store) loadLogRecords() error {
 		return ErrLogCorrupt
 	}
 
-	logFile, err := st.root.Open(logRecordsFilename)
+	logFile, err := st.fs.Open(logRecordsFilename)
 	if err != nil {
 		return err
 	}
@@ -406,12 +406,7 @@ func (st *Store) releaseStoreLock() {
 // The store owns the directory: files with no alive record are deleted here.
 // Backups and other data should live outside the store directory
 func (st *Store) reconcile() error {
-	dirFile, err := st.root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	entries, err := dirFile.ReadDir(-1)
+	entries, err := st.fs.ReadDir()
 	if err != nil {
 		return err
 	}
@@ -435,7 +430,7 @@ func (st *Store) reconcile() error {
 			stem := strings.TrimSuffix(name, newExt)
 			if name == logRecordsFilename+newExt ||
 				(st.ext != "" && strings.HasSuffix(stem, st.ext)) {
-				if err := st.root.Remove(name); err != nil {
+				if err := st.fs.Remove(name); err != nil {
 					return err
 				}
 				deleted = append(deleted, name)
@@ -443,7 +438,7 @@ func (st *Store) reconcile() error {
 			continue
 		}
 		if st.ext != "" && strings.HasSuffix(name, st.ext) && !owned[name] {
-			if err := st.root.Remove(name); err != nil {
+			if err := st.fs.Remove(name); err != nil {
 				return err
 			}
 			deleted = append(deleted, name)
@@ -462,12 +457,12 @@ func (st *Store) reconcile() error {
 // The copy is fatal: the corrupt log must not be silently destroyed, so a failed
 // quarantine aborts the repair and leaves the corrupt log in place
 func (st *Store) quarantineLog() error {
-	src, err := st.root.Open(logRecordsFilename)
+	src, err := st.fs.Open(logRecordsFilename)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	dst, err := st.root.OpenFile(corruptLogRecordsFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	dst, err := st.fs.OpenFile(corruptLogRecordsFilename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
@@ -492,12 +487,7 @@ func (st *Store) quarantineLog() error {
 // Temp files and the quarantine file are skipped; the reconcile pass cleans up temp files
 // afterwards
 func (st *Store) rebuildLog() (logRecords, error) {
-	dirFile, err := st.root.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer dirFile.Close()
-	entries, err := dirFile.ReadDir(-1)
+	entries, err := st.fs.ReadDir()
 	if err != nil {
 		return nil, err
 	}
@@ -517,7 +507,7 @@ func (st *Store) rebuildLog() (logRecords, error) {
 		if err != nil {
 			return nil, err
 		}
-		f, err := st.root.Open(name)
+		f, err := st.fs.Open(name)
 		if err != nil {
 			return nil, err
 		}
@@ -526,7 +516,7 @@ func (st *Store) rebuildLog() (logRecords, error) {
 		if err != nil {
 			return nil, err
 		}
-		stat, err := st.root.Stat(name)
+		stat, err := st.fs.Stat(name)
 		if err != nil {
 			return nil, err
 		}
@@ -603,10 +593,10 @@ func (st *Store) writeAtomically(name string, r io.Reader) error {
 
 // moveIntoPlace moves the temp file into place and fsyncs the directory so the rename is durable
 func (st *Store) moveIntoPlace(newName, name string) error {
-	if _, err := st.root.Stat(newName); err != nil {
+	if _, err := st.fs.Stat(newName); err != nil {
 		return err
 	}
-	if err := st.root.Rename(newName, name); err != nil {
+	if err := st.fs.Rename(newName, name); err != nil {
 		return err
 	}
 	return st.syncDir()
@@ -617,7 +607,7 @@ func (st *Store) moveIntoPlace(newName, name string) error {
 // store's back; a missing file or a size mismatch means the payload must be rewritten.
 // A same-size alteration is Verify's job, not dedup's cheap size check.
 func (st *Store) valueFileIntact(key string, size int64) bool {
-	stat, err := st.root.Stat(st.valueFilename(key))
+	stat, err := st.fs.Stat(st.valueFilename(key))
 	if err != nil {
 		return false
 	}
@@ -625,12 +615,7 @@ func (st *Store) valueFileIntact(key string, size int64) bool {
 }
 
 func (st *Store) syncDir() error {
-	dirFile, err := st.root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dirFile.Close()
-	return dirFile.Sync()
+	return st.fs.SyncDir()
 }
 
 // createLogRecord appends a new Create log record
@@ -740,7 +725,7 @@ func (st *Store) writeLogRecords(records logRecords) error {
 		return err
 	}
 	// refresh the identity so the next loadLogRecords skips the read
-	if stat, err := st.root.Stat(logRecordsFilename); err == nil {
+	if stat, err := st.fs.Stat(logRecordsFilename); err == nil {
 		st.logSize = stat.Size()
 		st.logMtime = stat.ModTime()
 	}
@@ -841,7 +826,7 @@ func (st *Store) Get(key string) (io.ReadCloser, error) {
 	if !ok || rec.Mt == Cut {
 		return nil, ErrKeyNotFound
 	}
-	rc, err := st.root.Open(st.valueFilename(key))
+	rc, err := st.fs.Open(st.valueFilename(key))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrKeyNotFound
@@ -880,7 +865,7 @@ func (st *Store) Verify(key string) error {
 		return ErrKeyNotFound
 	}
 	// the hash is computed outside the lock, so concurrent reads are not blocked
-	rc, err := st.root.Open(st.valueFilename(key))
+	rc, err := st.fs.Open(st.valueFilename(key))
 	st.mtx.RUnlock()
 	if err != nil {
 		return ErrValueMismatch
@@ -951,7 +936,7 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if slices.Equal(hashBytes, currentHash) && st.valueFileIntact(key, size) {
 		// the payload matches the log hash and the value file is intact:
 		// discard the temp file and skip the write
-		st.root.Remove(newName)
+		st.fs.Remove(newName)
 		debugf(start, "kevlar: set skipped", "key", key, "deduped", true)
 		return nil
 	}
@@ -1007,8 +992,8 @@ func (st *Store) Cut(key string) error {
 	}
 
 	absValueFilename := st.valueFilename(key)
-	if _, err := st.root.Stat(absValueFilename); err == nil {
-		if err = st.root.Remove(absValueFilename); err != nil {
+	if _, err := st.fs.Stat(absValueFilename); err == nil {
+		if err = st.fs.Remove(absValueFilename); err != nil {
 			return err
 		}
 	}
@@ -1068,7 +1053,7 @@ func (st *Store) FileModTime(key string) (int64, error) {
 	if err != nil {
 		return UnknownModTime, err
 	}
-	if stat, err := st.root.Stat(st.valueFilename(key)); err == nil {
+	if stat, err := st.fs.Stat(st.valueFilename(key)); err == nil {
 		return stat.ModTime().UTC().Unix(), nil
 	} else if os.IsNotExist(err) {
 		return UnknownModTime, nil
@@ -1089,7 +1074,7 @@ func (st *Store) Close() error {
 	st.closed = true
 	// best-effort: close both even on error
 	err := st.lockFile.Close()
-	if rerr := st.root.Close(); err == nil {
+	if rerr := st.fs.Close(); err == nil {
 		err = errors.Join(rerr, err)
 	}
 	return err

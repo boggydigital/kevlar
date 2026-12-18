@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
+	mrand "math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,7 +47,7 @@ func mockStore(t *testing.T) *Store {
 	st := &Store{
 		dir:      dir,
 		ext:      GobExt,
-		root:     root,
+		fs:       &rootFsys{root: root},
 		lockFile: lockFile,
 		log: []*logRecord{
 			{
@@ -1445,4 +1447,157 @@ func TestStore_DedupAlteredFile(t *testing.T) {
 	// Verify must pass: the file matches the log hash
 	err = st.Verify("key")
 	errNil(t, err)
+}
+
+// FuzzValidateKey — plan item 5.10 (decision)
+// Fuzzes the key validator: a valid key is returned unchanged (non-empty, at most
+// keyCharLimit bytes, all chars in [A-Za-z0-9_-], and no filename collision with the
+// log); an invalid key returns "" with the error naming the actual cause.
+func FuzzValidateKey(f *testing.F) {
+	f.Add("", ".gob")
+	f.Add("a", ".gob")
+	f.Add("_log", ".gob")
+	f.Add("_log", ".json")
+	f.Add("a b", ".gob")
+	f.Add("é", ".json")
+	f.Add("$Mft", ".gob")
+	f.Add(strings.Repeat("a", 128), ".gob")
+	f.Add(strings.Repeat("a", 129), ".json")
+	f.Add("key-with_underscore-and-hyphen", ".gob")
+
+	f.Fuzz(func(t *testing.T, key, ext string) {
+		st := &Store{ext: ext}
+		k, err := st.validateKey(key)
+		if err == nil {
+			// valid: the key is returned unchanged and satisfies every invariant
+			equalValues(t, k, key)
+			if key == "" {
+				t.Error("empty key returned as valid")
+			}
+			if len(key) > keyCharLimit {
+				t.Error("over-length key returned as valid")
+			}
+			if hasInvalidChar(key) {
+				t.Error("key with invalid char returned as valid")
+			}
+			if st.valueFilename(key) == logRecordsFilename {
+				t.Error("reserved key returned as valid")
+			}
+			return
+		}
+		// invalid: no key returned, and the error names the actual cause
+		equalValues(t, k, "")
+		if !errors.Is(err, ErrKeyEmpty) && !errors.Is(err, ErrKeyTooLong) && !errors.Is(err, ErrKeyUnsafe) && !errors.Is(err, ErrKeyReserved) {
+			t.Errorf("unexpected error: %v", err)
+		}
+		if key == "" && !errors.Is(err, ErrKeyEmpty) {
+			t.Errorf("empty key: got %v, want ErrKeyEmpty", err)
+		}
+		if len(key) > keyCharLimit && !errors.Is(err, ErrKeyTooLong) {
+			t.Errorf("over-length key: got %v, want ErrKeyTooLong", err)
+		}
+		if key != "" && len(key) <= keyCharLimit {
+			if hasInvalidChar(key) && !errors.Is(err, ErrKeyUnsafe) {
+				t.Errorf("unsafe key: got %v, want ErrKeyUnsafe", err)
+			}
+			if !hasInvalidChar(key) && st.valueFilename(key) == logRecordsFilename && !errors.Is(err, ErrKeyReserved) {
+				t.Errorf("reserved key: got %v, want ErrKeyReserved", err)
+			}
+		}
+	})
+}
+
+// hasInvalidChar reports whether the key contains a character outside [A-Za-z0-9_-].
+func hasInvalidChar(key string) bool {
+	for _, ch := range key {
+		if !('0' <= ch && ch <= '9' || 'a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' || ch == '-' || ch == '_') {
+			return true
+		}
+	}
+	return false
+}
+
+// TestStore_ModelRandomOps — plan item 5.10 (decision)
+// Random Set/Cut ops against a map[string][]byte model, then the store is
+// reopened and compared again: Len/Has/Get/Verify must all agree with the model.
+func TestStore_ModelRandomOps(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(1))
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+
+	model := map[string][]byte{}
+	const ops = 200
+	for i := 0; i < ops; i++ {
+		key := fmt.Sprintf("k%d", rng.Intn(20))
+		if rng.Intn(4) == 0 {
+			err := st.Cut(key)
+			errNil(t, err)
+			delete(model, key)
+			continue
+		}
+		content := make([]byte, rng.Intn(64))
+		for j := range content {
+			content[j] = byte(rng.Intn(256))
+		}
+		err = st.Set(key, bytes.NewReader(content))
+		errNil(t, err)
+		model[key] = content
+	}
+
+	// the store must agree with the model
+	n, err := st.Len()
+	errNil(t, err)
+	equalValues(t, n, len(model))
+	for key, want := range model {
+		has, err := st.Has(key)
+		errNil(t, err)
+		equalValues(t, has, true)
+		rc, err := st.Get(key)
+		errNil(t, err)
+		isNil(t, rc, false)
+		got, err := io.ReadAll(rc)
+		errNil(t, err)
+		errNil(t, rc.Close())
+		equalValues(t, string(got), string(want))
+		err = st.Verify(key)
+		errNil(t, err)
+	}
+	// keys never set (or cut) must be absent
+	for i := 0; i < 20; i++ {
+		key := fmt.Sprintf("k%d", i)
+		if _, ok := model[key]; ok {
+			continue
+		}
+		has, err := st.Has(key)
+		errNil(t, err)
+		equalValues(t, has, false)
+	}
+
+	// reopen and compare again
+	st2, err := New(dir, GobExt)
+	errNil(t, err)
+	n, err = st2.Len()
+	errNil(t, err)
+	equalValues(t, n, len(model))
+	for key, want := range model {
+		rc, err := st2.Get(key)
+		errNil(t, err)
+		isNil(t, rc, false)
+		got, err := io.ReadAll(rc)
+		errNil(t, err)
+		errNil(t, rc.Close())
+		equalValues(t, string(got), string(want))
+		err = st2.Verify(key)
+		errNil(t, err)
+	}
+	for i := 0; i < 20; i++ {
+		key := fmt.Sprintf("k%d", i)
+		if _, ok := model[key]; ok {
+			continue
+		}
+		has, err := st2.Has(key)
+		errNil(t, err)
+		equalValues(t, has, false)
+	}
 }
