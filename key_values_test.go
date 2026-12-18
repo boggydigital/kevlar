@@ -45,43 +45,41 @@ func mockStore(t *testing.T) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lockFile.Close() })
+	records := []*logRecord{
+		{
+			Ts: 1,
+			Mt: Create,
+			Id: "1",
+		},
+		{
+			Ts: 2,
+			Mt: Create,
+			Id: "2",
+		},
+		{
+			Ts: 3,
+			Mt: Update,
+			Id: "2",
+		},
+		{
+			Ts: 4,
+			Mt: Create,
+			Id: "3",
+		},
+		{
+			Ts: 5,
+			Mt: Cut,
+			Id: "1",
+		},
+	}
 	st := &Store{
 		dir:      dir,
 		ext:      GobExt,
 		fs:       &rootFsys{root: root},
 		lockFile: lockFile,
-		log: []*logRecord{
-			{
-				Ts: 1,
-				Mt: Create,
-				Id: "1",
-			},
-			{
-				Ts: 2,
-				Mt: Create,
-				Id: "2",
-			},
-			{
-				Ts: 3,
-				Mt: Update,
-				Id: "2",
-			},
-			{
-				Ts: 4,
-				Mt: Create,
-				Id: "3",
-			},
-			{
-				Ts: 5,
-				Mt: Cut,
-				Id: "1",
-			},
-		},
 	}
-	// rebuild the index from the preloaded log
-	st.setLog(st.log)
 	// write the log to disk so the read path reloads it like a real instance does
-	if err := st.writeLogRecords(st.log); err != nil {
+	if err := st.writeLogRecords(records); err != nil {
 		t.Fatal(err)
 	}
 	return st
@@ -343,10 +341,10 @@ func TestStore_SetDedup(t *testing.T) {
 	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
 	errNil(t, st.Set("1", strings.NewReader("1")))
-	equalValues(t, len(st.log), 1) // Create record
+	equalValues(t, len(st.records()), 1) // Create record
 
 	errNil(t, st.Set("1", strings.NewReader("1")))
-	equalValues(t, len(st.log), 1) // same content - no new records
+	equalValues(t, len(st.records()), 1) // same content - no new records
 }
 
 func TestStore_UpdateCompactsLog(t *testing.T) {
@@ -355,13 +353,13 @@ func TestStore_UpdateCompactsLog(t *testing.T) {
 	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
 
 	errNil(t, st.Set("1", strings.NewReader("1")))
-	equalValues(t, len(st.log), 1) // Create record
+	equalValues(t, len(st.records()), 1) // Create record
 
 	errNil(t, st.Set("1", strings.NewReader("2")))
-	equalValues(t, len(st.log), 2) // Update record
+	equalValues(t, len(st.records()), 2) // Update record
 
 	errNil(t, st.Set("1", strings.NewReader("3")))
-	equalValues(t, len(st.log), 2) // new Update replaces the old one
+	equalValues(t, len(st.records()), 2) // new Update replaces the old one
 }
 
 func TestStore_CutCompactsLog(t *testing.T) {
@@ -370,11 +368,11 @@ func TestStore_CutCompactsLog(t *testing.T) {
 	// build up: Create + Update for key "1"
 	errNil(t, st.Set("1", strings.NewReader("1")))
 	errNil(t, st.Set("1", strings.NewReader("2")))
-	equalValues(t, len(st.log), 2)
+	equalValues(t, len(st.records()), 2)
 
 	// Cut removes all records for the key and leaves a single Cut record
 	errNil(t, st.Cut("1"))
-	equalValues(t, len(st.log), 1)
+	equalValues(t, len(st.records()), 1)
 }
 
 func TestStore_GoroutineSafe(t *testing.T) {
@@ -464,9 +462,9 @@ func TestStore_LargeValueRoundTrip(t *testing.T) {
 
 	// Set, then dedup: the same content does not produce new log records
 	errNil(t, st.Set("big", bytes.NewReader(payload)))
-	equalValues(t, len(st.log), 1)
+	equalValues(t, len(st.records()), 1)
 	errNil(t, st.Set("big", bytes.NewReader(payload)))
-	equalValues(t, len(st.log), 1)
+	equalValues(t, len(st.records()), 1)
 
 	// Get returns the exact bytes
 	rc, err := st.Get("big")
@@ -739,7 +737,7 @@ func TestStore_ConcurrentSameKey(t *testing.T) {
 	}
 	wg.Wait()
 
-	equalValues(t, len(st.log), 2)
+	equalValues(t, len(st.records()), 2)
 
 	// re-setting the content found on disk must be a no-op: the log hash
 	// must match the file on disk, otherwise dedup would serve stale data
@@ -749,17 +747,17 @@ func TestStore_ConcurrentSameKey(t *testing.T) {
 	errNil(t, err)
 	errNil(t, rc.Close())
 
-	n := len(st.log)
+	n := len(st.records())
 	err = st.Set("key", strings.NewReader(string(data)))
 	errNil(t, err)
-	equalValues(t, len(st.log), n)
+	equalValues(t, len(st.records()), n)
 }
 
 func TestStore_TwoInstancesSameDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 
-	// two instances on the same dir must serialize their mutations instead
-	// of clobbering each other's in-memory logs
+	// two instances on the same dir must not clobber each other's in-memory logs:
+	// each mutation holds the flock, so a concurrent mutation fails fast with ErrStoreLocked
 	st1, err := New(dir, GobExt)
 	isNil(t, st1, false)
 	errNil(t, err)
@@ -1211,7 +1209,8 @@ func TestStore_LogIdentityInode(t *testing.T) {
 	// roll the log mtime back to st2's cached value so the size+mtime cache
 	// check cannot tell the rewrite from the cached log
 	logPath := filepath.Join(dir, logRecordsFilename)
-	err = os.Chtimes(logPath, st2.logMtime, st2.logMtime)
+	cachedMtime := st2.snapshot().stat.ModTime()
+	err = os.Chtimes(logPath, cachedMtime, cachedMtime)
 	errNil(t, err)
 
 	// instance 2 must reload, not serve its stale cached log

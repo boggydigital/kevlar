@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -46,18 +47,13 @@ const keyCharLimit = 128
 
 // Store is a filesystem-backed key-value store. It is safe for concurrent use.
 type Store struct {
-	dir       string
-	ext       string
-	fs        fsys
-	lockFile  *os.File
-	log       logRecords
-	index     map[string]*logRecord
-	liveCount int
-	mtx       sync.RWMutex
-	closed    bool
-	logSize   int64
-	logMtime  time.Time
-	logStat   os.FileInfo
+	dir      string
+	ext      string
+	fs       fsys
+	lockFile *os.File
+	snap     atomic.Pointer[snapshot]
+	mtx      sync.RWMutex
+	closed   bool
 }
 
 // validateExt rejects extensions that would break the store's filename mapping:
@@ -157,7 +153,6 @@ func open(dir, ext string, repair bool) (*Store, error) {
 		if err = st.writeLogRecords(records); err != nil {
 			return nil, err
 		}
-		st.setLog(records)
 		slog.Debug("kevlar: repair",
 			"dir", dir,
 			"quarantined", corruptLogRecordsFilename,
@@ -232,15 +227,20 @@ func debugf(start time.Time, msg string, keysAndValues ...any) {
 	slog.Debug(msg, args...)
 }
 
-// snapshot is a read-only view of the in-memory log.
+// snapshot is an immutable read-only view of the in-memory log. It is built
+// once and published atomically; readers serve the published snapshot and never
+// mutate it, so a concurrent mutation cannot race a reader.
 type snapshot struct {
 	log       logRecords
 	index     map[string]*logRecord
 	liveCount int
+	// stat is the identity of the file the snapshot was built from: the read
+	// path serves the snapshot only while the file is unchanged
+	stat os.FileInfo
 }
 
 // buildSnapshot builds a snapshot from the given records.
-func buildSnapshot(records logRecords) snapshot {
+func buildSnapshot(records logRecords, stat os.FileInfo) snapshot {
 	index := make(map[string]*logRecord, len(records))
 	for _, lr := range records {
 		index[lr.Id] = lr
@@ -251,51 +251,76 @@ func buildSnapshot(records logRecords) snapshot {
 			liveCount++
 		}
 	}
-	return snapshot{records, index, liveCount}
+	return snapshot{records, index, liveCount, stat}
+}
+
+// identityMatches reports whether the snapshot's identity is the file's identity.
+func identityMatches(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !os.SameFile(a, b) {
+		return false
+	}
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 // readSnapshotLocked returns the freshest view of the in-memory log. Caller must hold
-// st.mtx.RLock. The guard is a stat: when the log is unchanged the shared snapshot is
-// served; when it changed, the records are decoded into a local snapshot — the shared
-// cache is never written from the read path, so reads never take the write lock.
-// A missing log serves an empty snapshot; any other failure serves the shared snapshot.
-// A closed store serves the shared snapshot without touching the disk.
+// st.mtx.RLock. The guard is a stat: when the log is unchanged the published snapshot is
+// served; when it changed, the records are decoded and published — the snapshot is
+// immutable, so a concurrent mutation cannot race a reader.
+// A missing log serves an empty snapshot; any other failure serves the published snapshot.
+// A closed store serves the published snapshot without touching the disk.
 func (st *Store) readSnapshotLocked() (snapshot, error) {
 	if st.closed {
-		return snapshot{st.log, st.index, st.liveCount}, nil
+		return st.snapshot(), nil
 	}
 	stat, err := st.fs.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
 		return snapshot{}, nil
 	}
 	if err != nil {
-		return snapshot{st.log, st.index, st.liveCount}, err
-	}
-	if st.logSize == stat.Size() && st.logMtime.Equal(stat.ModTime()) &&
-		st.logStat != nil && os.SameFile(st.logStat, stat) {
-		return snapshot{st.log, st.index, st.liveCount}, nil
+		return st.snapshot(), err
 	}
 	if stat.Size() == 0 {
-		return snapshot{st.log, st.index, st.liveCount}, ErrLogCorrupt
+		return st.snapshot(), ErrLogCorrupt
+	}
+	snap := st.snapshot()
+	if identityMatches(snap.stat, stat) {
+		return snap, nil
 	}
 	logFile, err := st.fs.Open(logRecordsFilename)
 	if err != nil {
-		return snapshot{st.log, st.index, st.liveCount}, err
+		return st.snapshot(), err
 	}
 	defer logFile.Close()
 	var records logRecords
 	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
-		return snapshot{st.log, st.index, st.liveCount}, ErrLogCorrupt
+		return st.snapshot(), ErrLogCorrupt
 	}
-	return buildSnapshot(records), nil
+	decoded := buildSnapshot(records, stat)
+	st.snap.Store(&decoded)
+	return decoded, nil
 }
 
 // setLog replaces the in-memory log and rebuilds the index and live count from it.
-func (st *Store) setLog(records logRecords) {
-	snap := buildSnapshot(records)
-	st.log = records
-	st.index = snap.index
-	st.liveCount = snap.liveCount
+func (st *Store) setLog(records logRecords, stat os.FileInfo) {
+	snap := buildSnapshot(records, stat)
+	st.snap.Store(&snap)
+}
+
+// records returns the current log records.
+func (st *Store) records() logRecords {
+	return st.snapshot().log
+}
+
+// snapshot returns the published snapshot, or an empty one when none was published.
+func (st *Store) snapshot() snapshot {
+	s := st.snap.Load()
+	if s == nil {
+		return snapshot{}
+	}
+	return *s
 }
 
 func (st *Store) createWriteOnlyFile(name string) (file, error) {
@@ -322,21 +347,19 @@ func sha256Bytes(reader io.Reader) ([]byte, error) {
 // locking is needed there
 //
 // The read is skipped when the log is unchanged since the last load (size + mtime + inode):
-// st.log stays authoritative and the caller avoids a full read+decode
+// the published snapshot stays authoritative and the caller avoids a full read+decode
 func (st *Store) loadLogRecords() error {
 
 	stat, err := st.fs.Stat(logRecordsFilename)
 	if os.IsNotExist(err) {
-		st.setLog(nil)
-		st.logSize, st.logMtime = 0, time.Time{}
-		st.logStat = nil
+		st.setLog(nil, nil)
 		return nil
 	} else if err != nil {
 		return err
 	}
 
-	if st.logSize == stat.Size() && st.logMtime.Equal(stat.ModTime()) &&
-		st.logStat != nil && os.SameFile(st.logStat, stat) {
+	snap := st.snapshot()
+	if identityMatches(snap.stat, stat) {
 		return nil
 	}
 
@@ -359,15 +382,11 @@ func (st *Store) loadLogRecords() error {
 	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
 		return ErrLogCorrupt
 	}
-	st.setLog(records)
-
-	st.logSize = stat.Size()
-	st.logMtime = stat.ModTime()
-	st.logStat = stat
+	st.setLog(records, stat)
 
 	slog.Debug("kevlar: log reload",
 		"dir", st.dir,
-		"records", len(st.log),
+		"records", len(records),
 	)
 
 	return nil
@@ -447,7 +466,7 @@ func (st *Store) reconcile() error {
 	// stale records: a live record whose file is gone claims a value that does
 	// not exist — the record must go
 	var stale []string
-	for key, rec := range st.index {
+	for key, rec := range (st.snapshot()).index {
 		if rec.Mt == Cut {
 			continue
 		}
@@ -488,7 +507,7 @@ func (st *Store) reconcile() error {
 		if err != nil {
 			continue
 		}
-		rec, ok := st.index[key]
+		rec, ok := (st.snapshot()).index[key]
 		if !ok || rec.Mt == Cut {
 			// orphan: no live record — an interrupted create (newer than the
 			// log) is adopted; an interrupted cut (older) is deleted
@@ -718,24 +737,25 @@ func (st *Store) createLogRecord(key string, hash []byte, size int64) error {
 	}
 
 	// build a new log rather than appending in place, so a failed write
-	// leaves st.log untouched (disk and memory stay consistent)
-	newLog := make(logRecords, 0, len(st.log)+1)
-	newLog = append(newLog, st.log...)
+	// leaves the published snapshot untouched (disk and memory stay consistent)
+	snap := st.snapshot()
+	newLog := make(logRecords, 0, len(snap.log)+1)
+	newLog = append(newLog, snap.log...)
 	newLog = append(newLog, rec)
 	if err := st.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	st.setLog(newLog)
 	return nil
 }
 
 // updateLogRecord removes all existing log records of type Update and
 // appends a new Update log record
 func (st *Store) updateLogRecord(key string, hash []byte, size int64) error {
-	// build a new log rather than mutating st.log in place, so a failed
-	// write leaves st.log untouched (disk and memory stay consistent)
-	compactedLogRecords := make(logRecords, 0, len(st.log))
-	for _, lr := range st.log {
+	// build a new log rather than mutating the published snapshot in place, so a failed
+	// write leaves the published snapshot untouched (disk and memory stay consistent)
+	snap := st.snapshot()
+	compactedLogRecords := make(logRecords, 0, len(snap.log))
+	for _, lr := range snap.log {
 		if lr.Id == key && lr.Mt == Update {
 			continue
 		}
@@ -754,17 +774,17 @@ func (st *Store) updateLogRecord(key string, hash []byte, size int64) error {
 	if err := st.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	st.setLog(compactedLogRecords)
 	return nil
 }
 
 // cutLogRecord removes all existing log records (any type) for this key and
 // appends a new Cut log record
 func (st *Store) cutLogRecord(key string) error {
-	// build a new log rather than mutating st.log in place, so a failed
-	// write leaves st.log untouched (disk and memory stay consistent)
-	compactedLogRecords := make(logRecords, 0, len(st.log))
-	for _, lr := range st.log {
+	// build a new log rather than mutating the published snapshot in place, so a failed
+	// write leaves the published snapshot untouched (disk and memory stay consistent)
+	snap := st.snapshot()
+	compactedLogRecords := make(logRecords, 0, len(snap.log))
+	for _, lr := range snap.log {
 		if lr.Id == key {
 			continue
 		}
@@ -781,7 +801,6 @@ func (st *Store) cutLogRecord(key string) error {
 	if err := st.writeLogRecords(compactedLogRecords); err != nil {
 		return err
 	}
-	st.setLog(compactedLogRecords)
 	return nil
 }
 
@@ -791,22 +810,23 @@ func (st *Store) cutLogRecord(key string) error {
 func (st *Store) writeLogRecord(rec *logRecord) error {
 	st.mtx.Lock()
 	defer st.mtx.Unlock()
+	snap := st.snapshot()
 	if rec == nil {
-		return st.writeLogRecords(st.log)
+		return st.writeLogRecords(snap.log)
 	}
 	// build a new log rather than appending in place, so a failed write
-	// leaves st.log untouched (disk and memory stay consistent)
-	newLog := make(logRecords, 0, len(st.log)+1)
-	newLog = append(newLog, st.log...)
+	// leaves the published snapshot untouched (disk and memory stay consistent)
+	newLog := make(logRecords, 0, len(snap.log)+1)
+	newLog = append(newLog, snap.log...)
 	newLog = append(newLog, rec)
 	if err := st.writeLogRecords(newLog); err != nil {
 		return err
 	}
-	st.setLog(newLog)
 	return nil
 }
 
-// writeLogRecords writes the given records atomically. Caller must hold st.mtx
+// writeLogRecords writes the given records atomically and publishes the snapshot
+// built from them. Caller must hold st.mtx
 func (st *Store) writeLogRecords(records logRecords) error {
 	buf := new(bytes.Buffer)
 	if err := gob.NewEncoder(buf).Encode(records); err != nil {
@@ -815,16 +835,17 @@ func (st *Store) writeLogRecords(records logRecords) error {
 	if err := st.writeAtomically(logRecordsFilename, buf); err != nil {
 		return err
 	}
-	// refresh the identity so the next loadLogRecords skips the read
-	if stat, err := st.fs.Stat(logRecordsFilename); err == nil {
-		st.logSize = stat.Size()
-		st.logMtime = stat.ModTime()
+	// publish the snapshot built from the fresh file so the next read serves it
+	stat, err := st.fs.Stat(logRecordsFilename)
+	if err != nil {
+		return err
 	}
+	st.setLog(records, stat)
 	return nil
 }
 
 func (st *Store) currentHash(key string) []byte {
-	if rec, ok := st.index[key]; ok {
+	if rec, ok := (st.snapshot()).index[key]; ok {
 		// that should work even if the log record is Cut type
 		return rec.Hash
 	}
@@ -869,7 +890,7 @@ func (st *Store) Keys() (iter.Seq[string], error) {
 }
 
 func (st *Store) hasLocked(key string) bool {
-	rec, ok := st.index[key]
+	rec, ok := (st.snapshot()).index[key]
 	return ok && rec.Mt != Cut
 }
 
@@ -1024,7 +1045,7 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	hashBytes := hash.Sum(nil)
 	currentHash := st.currentHash(key)
 	var recordedSize int64
-	if rec, ok := st.index[key]; ok {
+	if rec, ok := (st.snapshot()).index[key]; ok {
 		recordedSize = rec.Size
 	}
 
