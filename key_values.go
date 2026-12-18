@@ -394,8 +394,8 @@ func (st *Store) loadLogRecords() error {
 
 // acquireStoreLock takes the in-process mutex and the inter-instance flock
 // for the store directory. The lock is held only for the duration of a
-// mutation, so two instances on the same dir serialize their mutations
-// instead of clobbering each other's in-memory logs.
+// mutation, so two instances on the same dir cannot interleave mutations
+// and clobber each other's in-memory logs.
 // Caller must not hold st.mtx before calling this
 //
 // The lock is taken non-blocking: if another instance holds the flock, this
