@@ -1131,6 +1131,200 @@ func TestStore_Repair(t *testing.T) {
 	errNil(t, err)
 }
 
+// TestStore_MissingLogAdoptsFiles — finding 1
+// A missing log with value files present is not a clean state: New fails with
+// ErrRepairRequired and Repair adopts every file (the log is rebuilt from the
+// surviving files, losing Cuts vs actual data).
+func TestStore_MissingLogAdoptsFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+	err = st.Set("a", strings.NewReader("aaa"))
+	errNil(t, err)
+	err = st.Set("b", strings.NewReader("bbb"))
+	errNil(t, err)
+	err = st.Close()
+	errNil(t, err)
+
+	// delete the log entirely — every present file is an orphan
+	err = os.Remove(filepath.Join(dir, logRecordsFilename))
+	errNil(t, err)
+
+	// New fails loudly with ErrRepairRequired
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
+
+	// Repair adopts every file and rebuilds the log
+	st3, err := Repair(dir, GobExt)
+	isNil(t, st3, false)
+	errNil(t, err)
+	report := st3.Recovered()
+	if report == nil {
+		t.Fatal("expected a recovery report")
+	}
+	if len(report.Adopted) != 2 {
+		t.Errorf("expected 2 adopted keys, got %v", report.Adopted)
+	}
+	for _, key := range []string{"a", "b"} {
+		found := false
+		for _, adopted := range report.Adopted {
+			if adopted == key {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected %s in adopted keys, got %v", key, report.Adopted)
+		}
+	}
+	n, err := st3.Len()
+	errNil(t, err)
+	equalValues(t, n, 2)
+	err = st3.Verify("a")
+	errNil(t, err)
+	err = st3.Verify("b")
+	errNil(t, err)
+	err = st3.Close()
+	errNil(t, err)
+}
+
+// TestStore_OlderDamagedFileKept — finding 2
+// An older-than-log file with a wrong hash is damage, not an interrupted write:
+// the record is kept, New opens, and Verify reports the mismatch.
+func TestStore_OlderDamagedFileKept(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+	err = st.Set("key", strings.NewReader("content"))
+	errNil(t, err)
+	err = st.Close()
+	errNil(t, err)
+
+	// damage the file behind the store's back, older than the log
+	err = os.WriteFile(filepath.Join(dir, "key.gob"), []byte("tampered"), 0644)
+	errNil(t, err)
+	old := time.Now().Add(-time.Hour)
+	err = os.Chtimes(filepath.Join(dir, "key.gob"), old, old)
+	errNil(t, err)
+
+	// the record is kept: New opens and does not adopt or drop the key
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, false)
+	errNil(t, err)
+	has, err := st2.Has("key")
+	errNil(t, err)
+	equalValues(t, has, true)
+
+	// Verify reports the mismatch
+	err = st2.Verify("key")
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrValueMismatch), true)
+	err = st2.Close()
+	errNil(t, err)
+}
+
+// TestStore_FailedSetLeavesNoTemp — finding 3
+// A Set that fails leaves no temp file behind: both a phase-1 write failure
+// and a commit failure (store locked) remove the temp file.
+func TestStore_FailedSetLeavesNoTemp(t *testing.T) {
+	t.Run("phase-1 write failure", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), testDir)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+			return &flakyFsys{
+				inner: &rootFsys{root: root},
+				mode:  "fail",
+				kind:  "write",
+				at:    1,
+				err:   errors.New("write failed"),
+			}
+		})
+		err := st.Set("key", strings.NewReader("x"))
+		errNonNil(t, err)
+		// no temp files remain
+		entries, err := st.fs.ReadDir()
+		errNil(t, err)
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasSuffix(name, newExt) {
+				t.Errorf("temp file left behind: %s", name)
+			}
+		}
+	})
+
+	t.Run("commit failure", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), testDir)
+		st := newStore(t, dir, GobExt)
+
+		// hold the flock raw so acquireStoreLock fails at commit
+		lockFile, err := os.OpenFile(filepath.Join(dir, lockFilename), os.O_RDWR, 0)
+		errNil(t, err)
+		defer lockFile.Close()
+		err = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		errNil(t, err)
+		defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+		err = st.Set("key", strings.NewReader("x"))
+		errNonNil(t, err)
+		equalValues(t, errors.Is(err, ErrStoreLocked), true)
+		// no temp files remain
+		entries, err := st.fs.ReadDir()
+		errNil(t, err)
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasSuffix(name, newExt) {
+				t.Errorf("temp file left behind: %s", name)
+			}
+		}
+	})
+}
+
+// TestStore_DroppedFileReport — finding 4
+// A live record whose file is gone is not a clean state: New fails with
+// ErrRepairRequired and Repair drops the stale record, reporting it.
+func TestStore_DroppedFileReport(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+	err = st.Set("gone", strings.NewReader("content"))
+	errNil(t, err)
+	err = st.Set("stays", strings.NewReader("content"))
+	errNil(t, err)
+	err = st.Close()
+	errNil(t, err)
+
+	// delete the value file behind the store's back — a live record with a missing file
+	err = os.Remove(filepath.Join(dir, "gone.gob"))
+	errNil(t, err)
+
+	// New fails loudly: a live record with no file is not a clean state
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
+
+	// Repair drops the stale record and reports it
+	st3, err := Repair(dir, GobExt)
+	isNil(t, st3, false)
+	errNil(t, err)
+	report := st3.Recovered()
+	if report == nil {
+		t.Fatal("expected a recovery report")
+	}
+	if len(report.Dropped) != 1 || report.Dropped[0] != "gone" {
+		t.Errorf("expected [gone], got %v", report.Dropped)
+	}
+	// the intact key survives
+	has, err := st3.Has("stays")
+	errNil(t, err)
+	equalValues(t, has, true)
+	err = st3.Close()
+	errNil(t, err)
+}
+
 func TestStore_KeyCaseSensitive(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	st, err := New(dir, GobExt)
