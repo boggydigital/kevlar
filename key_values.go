@@ -4,7 +4,6 @@ package kevlar
 
 import (
 	"bytes"
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/gob"
@@ -39,6 +38,10 @@ var (
 	ErrClosed        = errors.New("kevlar: store is closed")
 	ErrLogCorrupt    = errors.New("kevlar: corrupt log")
 	ErrExtInvalid    = errors.New("kevlar: invalid extension")
+	// returned by New when the directory state needs recovery: a corrupt log,
+	// a missing log with value files, stale records or orphans. Repair is the
+	// explicit recovery path.
+	ErrRepairRequired = errors.New("kevlar: repair required")
 )
 
 // keyCharLimit bounds the key length.
@@ -56,6 +59,9 @@ type Store struct {
 	snap     atomic.Pointer[snapshot]
 	mtx      sync.RWMutex
 	closed   atomic.Bool
+	// report is the recovery report from the startup repair pass; nil for a
+	// store opened via New
+	report *RecoveryReport
 }
 
 // validateExt rejects extensions that would break the store's filename mapping:
@@ -89,7 +95,10 @@ func validateExt(ext string) error {
 // rebuilt from the surviving value files before the instance is returned; a healthy log is a
 // no-op. If another instance holds the store lock, open returns ErrStoreLocked immediately.
 // On every error path the store lock is released and the files are closed.
-func open(dir, ext string, repair bool) (*Store, error) {
+// connect opens the directory and takes the store lock.
+// The store holds everything needed for cleanup: the filesystem handle (which
+// wraps the root) and the lock file.
+func connect(dir, ext string) (*Store, error) {
 	if err := validateExt(ext); err != nil {
 		return nil, err
 	}
@@ -129,57 +138,23 @@ func open(dir, ext string, repair bool) (*Store, error) {
 		return nil, err
 	}
 
-	// on any error after acquiring the lock, release it and close the files;
-	// the success path releases the lock explicitly and sets ok
-	ok := false
-	defer func() {
-		if !ok {
-			st.releaseStoreLock()
-			lockFile.Close()
-			root.Close()
-		}
-	}()
-
-	if err = st.loadLogRecords(); err != nil && !os.IsNotExist(err) {
-		if !repair || !errors.Is(err, ErrLogCorrupt) {
-			return nil, err
-		}
-		// quarantine the corrupt log for forensics before it is overwritten
-		if err = st.quarantineLog(); err != nil {
-			return nil, err
-		}
-		records, err := st.rebuildLog()
-		if err != nil {
-			return nil, err
-		}
-		if err = st.writeLogRecords(records); err != nil {
-			return nil, err
-		}
-		slog.Debug("kevlar: repair",
-			"dir", dir,
-			"quarantined", corruptLogRecordsFilename,
-			"records", len(records),
-		)
-	} else if err == nil && repair {
-		slog.Debug("kevlar: repair skipped", "dir", dir)
-	}
-
-	if err = st.reconcile(); err != nil {
-		return nil, err
-	}
-
-	st.releaseStoreLock()
-	ok = true
 	return st, nil
+}
+
+// cleanup releases the lock and closes the files.
+func (st *Store) cleanup() {
+	st.releaseStoreLock()
+	st.lockFile.Close()
+	st.fs.Close()
 }
 
 // New connects a new local key value storage at the specified directory and will use the
 // specified extension for the value files.
 // The store owns the directory: at startup it removes temp files left behind by interrupted
-// writes and repairs the log against the value files — a value file newer than the log is an
-// interrupted Set and is adopted, an orphan older than the log is an interrupted Cut and is
-// deleted, and a live record whose file is gone is dropped. Backups and other data should
-// live outside the store directory.
+// writes. If the directory state needs recovery — a corrupt log, a missing log with value
+// files, stale records or orphans — New returns ErrRepairRequired and the store is not
+// opened; Repair is the explicit recovery path. Backups and other data should live outside
+// the store directory.
 //
 // The extension must start with a dot, contain no path separators, and not be a name the
 // store uses itself (.new, .lock, .corrupt).
@@ -194,11 +169,33 @@ func open(dir, ext string, repair bool) (*Store, error) {
 // If another instance holds the store lock, New returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
 func New(dir, ext string) (*Store, error) {
-	return open(dir, ext, false)
+	st, err := connect(dir, ext)
+	if err != nil {
+		return nil, err
+	}
+
+	// routine maintenance: remove temp files left behind by interrupted writes
+	if err = st.removeTempFiles(); err != nil {
+		st.cleanup()
+		return nil, err
+	}
+
+	if err = st.confirmLogState(); err != nil {
+		st.cleanup()
+		return nil, err
+	}
+
+	if err = st.confirmCleanState(); err != nil {
+		st.cleanup()
+		return nil, err
+	}
+
+	st.releaseStoreLock()
+	return st, nil
 }
 
 // Repair rebuilds the log from the value files when the log is corrupt.
-// New fails with ErrLogCorrupt in that case; Repair is the explicit recovery path.
+// New fails with ErrRepairRequired in that case; Repair is the explicit recovery path.
 // The corrupt log is copied to the quarantine filename for forensics (never silently destroyed),
 // then the log is rebuilt from the surviving value files and rewritten atomically.
 // Any ext-suffixed file in the directory is treated as a live value: key = filename sans
@@ -206,27 +203,82 @@ func New(dir, ext string) (*Store, error) {
 // unrecoverable).
 // A file whose stem is not a valid key aborts the repair.
 // The store is reopened and returned healthy; a healthy log is a no-op.
+// The recovery report is available via Store.Recovered: adopted keys, dropped keys
+// and deleted orphans.
 //
 // If another instance holds the store lock, Repair returns ErrStoreLocked immediately —
 // the store is not opened. Retry with backoff or handle the error.
 func Repair(dir, ext string) (*Store, error) {
-	return open(dir, ext, true)
+	st, err := connect(dir, ext)
+	if err != nil {
+		return nil, err
+	}
+
+	report := &RecoveryReport{}
+
+	// routine maintenance: remove temp files left behind by interrupted writes
+	if err = st.removeTempFiles(); err != nil {
+		st.cleanup()
+		return nil, err
+	}
+
+	// load the log — a corrupt log is repaired; anything else is an error
+	err = st.loadLogRecords()
+	if err != nil && !errors.Is(err, ErrLogCorrupt) {
+		st.cleanup()
+		return nil, err
+	}
+	if err != nil {
+		// quarantine the corrupt log for forensics before it is overwritten
+		if err := st.quarantineLog(); err != nil {
+			st.cleanup()
+			return nil, err
+		}
+		records, err := st.rebuildLog(report)
+		if err != nil {
+			st.cleanup()
+			return nil, err
+		}
+		if err := st.writeLogRecords(records); err != nil {
+			st.cleanup()
+			return nil, err
+		}
+		slog.Debug("kevlar: repair",
+			"dir", st.dir,
+			"quarantined", corruptLogRecordsFilename,
+			"records", len(records),
+		)
+	}
+
+	reconcileReport, err := st.reconcile()
+	if err != nil {
+		st.cleanup()
+		return nil, err
+	}
+	report.Adopted = append(report.Adopted, reconcileReport.Adopted...)
+	report.Dropped = append(report.Dropped, reconcileReport.Dropped...)
+	report.Deleted = append(report.Deleted, reconcileReport.Deleted...)
+	st.report = report
+
+	st.releaseStoreLock()
+	return st, nil
+}
+
+// Recovered returns the recovery report from the startup repair pass —
+// nil for a store opened via New
+func (st *Store) Recovered() *RecoveryReport {
+	return st.report
 }
 
 func timeNow() int64 {
 	return time.Now().UTC().Unix()
 }
 
-// debugf logs msg with the elapsed time since start in milliseconds.
-// When debug logging is disabled, nothing runs beyond the level check.
-func debugf(start time.Time, msg string, keysAndValues ...any) {
-	if !slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-		return
-	}
-	args := make([]any, 0, len(keysAndValues)+2)
-	args = append(args, keysAndValues...)
-	args = append(args, "duration_ms", time.Since(start).Milliseconds())
-	slog.Debug(msg, args...)
+// RecoveryReport describes what the startup recovery pass did.
+type RecoveryReport struct {
+	Adopted []string // keys whose files were adopted: interrupted Creates, or every file when the log is missing
+	Dropped []string // keys whose records were dropped: live record whose file is gone
+	Deleted []string // orphans deleted: interrupted Cuts
 }
 
 // snapshot is an immutable read-only view of the in-memory log. It is built
@@ -444,21 +496,129 @@ func (st *Store) hashFile(name string) ([]byte, error) {
 	return hash.Sum(nil), nil
 }
 
+// removeTempFiles removes the temp files left behind by interrupted writes.
+// Routine maintenance — no report, no error unless a file cannot be removed.
+func (st *Store) removeTempFiles() error {
+	entries, err := st.fs.ReadDir()
+	if err != nil {
+		return err
+	}
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, newExt) {
+			continue
+		}
+		// only delete temp files this store creates: value temp files
+		// (<value filename>.new) and the log temp file
+		stem := strings.TrimSuffix(name, newExt)
+		if name == logRecordsFilename+newExt ||
+			(st.ext != "" && strings.HasSuffix(stem, st.ext)) {
+			if err := st.fs.Remove(name); err != nil {
+				return err
+			}
+			removed++
+		}
+	}
+	if removed > 0 {
+		slog.Debug("kevlar: temp cleanup", "dir", st.dir, "removed", removed)
+	}
+	return nil
+}
+
+// confirmLogState loads the log and returns ErrRepairRequired if the log is
+// corrupt; a missing log is not an error
+func (st *Store) confirmLogState() error {
+	err := st.loadLogRecords()
+	if err != nil && !os.IsNotExist(err) {
+		if !errors.Is(err, ErrLogCorrupt) {
+			return err
+		}
+		return ErrRepairRequired
+	}
+	return nil
+}
+
+// confirmCleanState returns ErrRepairRequired if the directory state needs
+// recovery. The checks cover the data-relevant states that cannot be mitigated
+// during connection: a live record whose file is gone, a value file with no
+// live record (an interrupted create or cut, including every file when the log
+// is missing), and a live record whose file is newer than the log with a
+// different hash (an interrupted Set whose log write never happened).
+// An older file with a wrong size or hash is damage, not an interrupted write —
+// the record is kept and Verify reports the mismatch.
+func (st *Store) confirmCleanState() error {
+	entries, err := st.fs.ReadDir()
+	if err != nil {
+		return err
+	}
+	snap := st.snapshot()
+	var logMtime time.Time
+	if snap.stat != nil {
+		logMtime = snap.stat.ModTime()
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == lockFilename || name == logRecordsFilename {
+			continue
+		}
+		if strings.HasSuffix(name, newExt) {
+			continue
+		}
+		if st.ext == "" || !strings.HasSuffix(name, st.ext) {
+			continue
+		}
+		key := strings.TrimSuffix(name, st.ext)
+		stat, err := st.fs.Stat(name)
+		if err != nil {
+			continue
+		}
+		rec, ok := snap.index[key]
+		if !ok || rec.Mt == Cut {
+			// orphan: no live record — interrupted create or cut
+			return ErrRepairRequired
+		}
+		// live record — suspect only if newer than the log
+		suspect := !logMtime.IsZero() && !stat.ModTime().Before(logMtime.Add(-mtimeTolerance))
+		if !suspect {
+			continue
+		}
+		hash, err := st.hashFile(name)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(hash, rec.Hash) {
+			return ErrRepairRequired
+		}
+	}
+	// stale records: a live record whose file is gone
+	for key, rec := range snap.index {
+		if rec.Mt == Cut {
+			continue
+		}
+		if _, err := st.fs.Stat(st.valueFilename(key)); err != nil {
+			return ErrRepairRequired
+		}
+	}
+	return nil
+}
+
 // reconcile repairs the store after an interrupted mutation.
 // A value file must not be newer than the log: an interrupted Set renames the
 // file before writing the log, so a file newer than the log is a renamed value
 // whose log write never happened. Such files are rehashed and adopted.
 // Orphans from an interrupted Cut are older than the log and are deleted.
 // Stale records (a live record whose file is gone) are dropped.
-func (st *Store) reconcile() error {
+func (st *Store) reconcile() (*RecoveryReport, error) {
+	report := &RecoveryReport{}
 	entries, err := st.fs.ReadDir()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	logStat, err := st.fs.Stat(logRecordsFilename)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, err
 	}
 	var logMtime time.Time
 	if err == nil {
@@ -478,27 +638,17 @@ func (st *Store) reconcile() error {
 	}
 	for _, key := range stale {
 		if err := st.cutLogRecord(key); err != nil {
-			return err
+			return nil, err
 		}
+		report.Dropped = append(report.Dropped, key)
 	}
 
-	var deleted []string
 	for _, e := range entries {
 		name := e.Name()
 		if name == lockFilename || name == logRecordsFilename {
 			continue
 		}
 		if strings.HasSuffix(name, newExt) {
-			// only delete temp files this store creates: value temp files
-			// (<value filename>.new) and the log temp file
-			stem := strings.TrimSuffix(name, newExt)
-			if name == logRecordsFilename+newExt ||
-				(st.ext != "" && strings.HasSuffix(stem, st.ext)) {
-				if err := st.fs.Remove(name); err != nil {
-					return err
-				}
-				deleted = append(deleted, name)
-			}
 			continue
 		}
 		if st.ext == "" || !strings.HasSuffix(name, st.ext) {
@@ -511,51 +661,55 @@ func (st *Store) reconcile() error {
 		}
 		rec, ok := (st.snapshot()).index[key]
 		if !ok || rec.Mt == Cut {
-			// orphan: no live record — an interrupted create (newer than the
-			// log) is adopted; an interrupted cut (older) is deleted
-			if logMtime.IsZero() || !stat.ModTime().After(logMtime) {
-				if err := st.fs.Remove(name); err != nil {
-					return err
+			// orphan: no live record — an interrupted create (newer than the log,
+			// or the log missing) is adopted; an interrupted cut (older than a
+			// present log) is deleted
+			if logMtime.IsZero() || stat.ModTime().After(logMtime) {
+				hash, err := st.hashFile(name)
+				if err != nil {
+					return nil, err
 				}
-				deleted = append(deleted, name)
+				if err := st.createLogRecord(key, hash, stat.Size()); err != nil {
+					return nil, err
+				}
+				report.Adopted = append(report.Adopted, key)
 				continue
 			}
-			hash, err := st.hashFile(name)
-			if err != nil {
-				return err
+			if err := st.fs.Remove(name); err != nil {
+				return nil, err
 			}
-			if err := st.createLogRecord(key, hash, stat.Size()); err != nil {
-				return err
-			}
+			report.Deleted = append(report.Deleted, key)
 			continue
 		}
-		// live record — suspect if newer than the log or size mismatch
+		// live record — suspect only if newer than the log; an older file with a
+		// wrong size or hash is damage, not an interrupted write — keep the record
+		// and let Verify report the mismatch
 		suspect := !logMtime.IsZero() && !stat.ModTime().Before(logMtime.Add(-mtimeTolerance))
-		if rec.Size > 0 && stat.Size() != rec.Size {
-			suspect = true
-		}
 		if !suspect {
 			continue
 		}
 		hash, err := st.hashFile(name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if slices.Equal(hash, rec.Hash) {
 			continue
 		}
-		// the log write never happened (or the record is stale) — adopt the file
+		// the log write never happened — adopt the file
 		if err := st.updateLogRecord(key, hash, stat.Size()); err != nil {
-			return err
+			return nil, err
 		}
+		report.Adopted = append(report.Adopted, key)
 	}
-	if len(deleted) > 0 {
+	if report.Adopted != nil || report.Dropped != nil || report.Deleted != nil {
 		slog.Debug("kevlar: reconcile",
 			"dir", st.dir,
-			"deleted", deleted,
+			"adopted", report.Adopted,
+			"dropped", report.Dropped,
+			"deleted", report.Deleted,
 		)
 	}
-	return nil
+	return report, nil
 }
 
 // quarantineLog copies the corrupt log to the quarantine filename for forensics.
@@ -589,9 +743,8 @@ func (st *Store) quarantineLog() error {
 // never made it to the log.
 // Resurrecting them is better than deleting them.
 // A file whose stem is not a valid key aborts the repair.
-// Temp files and the quarantine file are skipped; the reconcile pass cleans up temp files
-// afterwards
-func (st *Store) rebuildLog() (logRecords, error) {
+// Temp files and the quarantine file are skipped; temp files are removed at connection
+func (st *Store) rebuildLog(report *RecoveryReport) (logRecords, error) {
 	entries, err := st.fs.ReadDir()
 	if err != nil {
 		return nil, err
@@ -631,6 +784,7 @@ func (st *Store) rebuildLog() (logRecords, error) {
 			Mt:   Create,
 			Hash: hash,
 		})
+		report.Adopted = append(report.Adopted, key)
 	}
 	slog.Debug("kevlar: rebuild",
 		"dir", st.dir,
@@ -926,7 +1080,6 @@ func (st *Store) Get(key string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	start := time.Now()
 	st.mtx.RLock()
 	defer st.mtx.RUnlock()
 	if st.closed.Load() {
@@ -947,7 +1100,7 @@ func (st *Store) Get(key string) (io.ReadCloser, error) {
 		}
 		return nil, err
 	}
-	debugf(start, "kevlar: get", "key", key)
+	slog.Debug("kevlar: get", "key", key)
 	return rc, nil
 }
 
@@ -961,7 +1114,6 @@ func (st *Store) Verify(key string) error {
 	if err != nil {
 		return err
 	}
-	start := time.Now()
 	st.mtx.RLock()
 	if st.closed.Load() {
 		st.mtx.RUnlock()
@@ -993,7 +1145,7 @@ func (st *Store) Verify(key string) error {
 	if !slices.Equal(hash, record.Hash) {
 		return ErrValueMismatch
 	}
-	debugf(start, "kevlar: verify ok", "key", key)
+	slog.Debug("kevlar: verify ok", "key", key)
 	return nil
 }
 
@@ -1004,9 +1156,10 @@ func (st *Store) Verify(key string) error {
 // if the value actually changed, so large values are not buffered in memory.
 //
 // If the store is closed, Set returns ErrClosed before streaming. If another instance holds
-// the store lock, Set returns ErrStoreLocked immediately — the payload has already been
-// streamed to a temp file, but nothing is moved into place and no log record is written; the
-// temp file is reclaimed by the startup reconcile pass. Retry with backoff or handle the error.
+// the store lock, Set returns ErrStoreLocked immediately — nothing is moved into place and no
+// log record is written. The temp file is removed on every non-success return; a crash between
+// the stream and the commit leaves it for the startup reconcile pass. Retry with backoff or
+// handle the error.
 func (st *Store) Set(key string, reader io.Reader) error {
 	key, err := st.validateKey(key)
 	if err != nil {
@@ -1018,8 +1171,6 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if st.closed.Load() {
 		return ErrClosed
 	}
-	start := time.Now()
-
 	// phase 1: stream the payload to a unique temp file while hashing it, outside
 	// the lock — the temp file is unique per in-flight write so concurrent Sets of
 	// the same key do not race on it
@@ -1032,6 +1183,19 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if err != nil {
 		return err
 	}
+	// remove the temp file on every non-success return; a crash between the stream
+	// and the commit leaves it for the startup reconcile pass
+	moved := false
+	conditionalRemove := func() {
+		if !moved {
+			if err := st.fs.Remove(newName); err != nil {
+				slog.Debug("kevlar: set temp cleanup", "dir", st.dir, "err", err)
+			}
+		}
+	}
+
+	defer conditionalRemove()
+
 	hash := sha256.New()
 	size, err := io.Copy(io.MultiWriter(newFile, hash), reader)
 	if err != nil {
@@ -1066,14 +1230,14 @@ func (st *Store) Set(key string, reader io.Reader) error {
 	if slices.Equal(hashBytes, currentHash) && st.valueFileIntact(key, recordedSize, size) {
 		// the payload matches the log hash and the value file is intact:
 		// discard the temp file and skip the write
-		st.fs.Remove(newName)
-		debugf(start, "kevlar: set skipped", "key", key, "deduped", true)
+		slog.Debug("kevlar: set skipped", "key", key, "deduped", true)
 		return nil
 	}
 
 	if err = st.moveIntoPlace(newName, st.valueFilename(key)); err != nil {
 		return err
 	}
+	moved = true
 
 	switch st.hasLocked(key) {
 	case true:
@@ -1085,7 +1249,7 @@ func (st *Store) Set(key string, reader io.Reader) error {
 		return err
 	}
 
-	debugf(start, "kevlar: set", "key", key, "bytes", size, "deduped", false)
+	slog.Debug("kevlar: set", "key", key, "bytes", size, "deduped", false)
 	return nil
 }
 
@@ -1100,7 +1264,6 @@ func (st *Store) Cut(key string) error {
 	if err != nil {
 		return err
 	}
-	start := time.Now()
 	if err := st.acquireStoreLock(); err != nil {
 		return err
 	}
@@ -1128,7 +1291,7 @@ func (st *Store) Cut(key string) error {
 		}
 	}
 
-	debugf(start, "kevlar: cut", "key", key)
+	slog.Debug("kevlar: cut", "key", key)
 	return nil
 }
 

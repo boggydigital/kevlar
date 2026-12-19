@@ -94,6 +94,23 @@ func newStore(t *testing.T, dir, ext string) *Store {
 	return store
 }
 
+// reopenStore reopens the store after a crash or an interrupted mutation:
+// New while the directory is clean, Repair otherwise
+func reopenStore(t *testing.T, dir string) *Store {
+	t.Helper()
+	st, err := New(dir, GobExt)
+	if err == nil {
+		return st
+	}
+	if !errors.Is(err, ErrRepairRequired) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	st, err = Repair(dir, GobExt)
+	errNil(t, err)
+	isNil(t, st, false)
+	return st
+}
+
 // The helpers below replace the testo assertions with stdlib-only equivalents.
 
 func errNil(t *testing.T, err error) {
@@ -846,9 +863,7 @@ func TestStore_StartupReconcile(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, "user.new"), []byte("data"), 0644)
 	errNil(t, err)
 
-	st2, err := New(dir, GobExt)
-	isNil(t, st2, false)
-	errNil(t, err)
+	st2 := reopenStore(t, dir)
 
 	// the temp file is gone; the regular key and user data survive
 	_, err = os.Stat(filepath.Join(dir, "regular.gob.new"))
@@ -1037,11 +1052,11 @@ func TestStore_EmptyLogRepair(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), []byte{}, 0644)
 	errNil(t, err)
 
-	// New fails loudly with ErrLogCorrupt
+	// New fails loudly with ErrRepairRequired
 	st2, err := New(dir, GobExt)
 	isNil(t, st2, true)
 	errNonNil(t, err)
-	equalValues(t, errors.Is(err, ErrLogCorrupt), true)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
 
 	// Repair rebuilds the log from the value files
 	st3, err := Repair(dir, GobExt)
@@ -1057,7 +1072,7 @@ func TestStore_EmptyLogRepair(t *testing.T) {
 }
 
 func TestStore_Repair(t *testing.T) {
-	// a corrupt log is detected as ErrLogCorrupt by New; Repair quarantines
+	// a corrupt log is detected by New; Repair quarantines
 	// it and rebuilds the log from the value files
 	dir := filepath.Join(t.TempDir(), testDir)
 	st, err := New(dir, GobExt)
@@ -1076,11 +1091,11 @@ func TestStore_Repair(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), data[:len(data)/2], 0644)
 	errNil(t, err)
 
-	// New fails loudly with ErrLogCorrupt
+	// New fails loudly with ErrRepairRequired
 	st2, err := New(dir, GobExt)
 	isNil(t, st2, true)
 	errNonNil(t, err)
-	equalValues(t, errors.Is(err, ErrLogCorrupt), true)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
 
 	// Repair quarantines the corrupt log and rebuilds from the value files
 	st3, err := Repair(dir, GobExt)
@@ -1262,14 +1277,19 @@ func TestStore_ReconcileConfinedToRoot(t *testing.T) {
 
 	// reconcile must run against the root handle, not the path: the decoy's
 	// file must not be acted on
-	err = st.reconcile()
+	report, err := st.reconcile()
 
-	// the real store's orphan is deleted; the decoy is untouched
-	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
-		t.Errorf("reconcile should delete the real store's orphan, err=%v", err)
+	// the real store's orphan is adopted (a missing log adopts every file);
+	// the decoy is untouched
+	if _, err := os.Stat(orphan); err != nil {
+		t.Errorf("reconcile should adopt the real store's orphan, err=%v", err)
 	}
 	if _, err := os.Stat(decoy); err != nil {
 		t.Errorf("reconcile should not touch the decoy, err=%v", err)
+	}
+	// the report records the adoption — proof that reconcile ran against the root
+	if len(report.Adopted) != 1 || report.Adopted[0] != "orphan" {
+		t.Errorf("reconcile should adopt the real store's orphan, report=%+v", report)
 	}
 	// a spurious reconcile error (e.g. from acting on the decoy's file)
 	// must not be reported either
@@ -1624,7 +1644,7 @@ func TestStore_ModelRandomOps(t *testing.T) {
 	}
 }
 
-// newFlakyStore builds a Store with the given fs, mirroring open()'s setup.
+// newFlakyStore builds a Store with the given fs, mirroring connect()'s setup.
 // The store is not opened (no loadLogRecords/reconcile); the caller drives it.
 func newFlakyStore(t *testing.T, dir string, build func(root *os.Root) fsys) *Store {
 	t.Helper()
@@ -1718,8 +1738,7 @@ func TestStore_CrashSet(t *testing.T) {
 				}()
 
 				// reopen with the real fs and check the invariants
-				st2, err := New(dir, GobExt)
-				errNil(t, err)
+				st2 := reopenStore(t, dir)
 				defer st2.Close()
 
 				n, err := st2.Len()
@@ -1780,8 +1799,7 @@ func TestStore_CrashCreate(t *testing.T) {
 				}()
 
 				// reopen with the real fs and check the invariants
-				st2, err := New(dir, GobExt)
-				errNil(t, err)
+				st2 := reopenStore(t, dir)
 				defer st2.Close()
 
 				has, err := st2.Has("key")
