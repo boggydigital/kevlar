@@ -19,6 +19,11 @@ jobs:
       run: go get -t ./...
     - name: Vet
       run: go vet ./...
+    - name: Staticcheck
+      uses: dominikh/staticcheck-action@v1
+      with:
+        version: "2026.2.2"
+        install-go: false
     - name: Test
       run: go test -race -cover . -v
     - name: Concurrency
