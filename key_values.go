@@ -1,5 +1,30 @@
 //go:build unix
 
+// Package kevlar is a minimal filesystem-backed key-value store.
+//
+// The store owns the directory: at startup it removes temp files left behind by
+// interrupted writes. If the directory state needs recovery — a corrupt log, a
+// missing log with value files, stale records or orphans — New returns
+// ErrRepairRequired and the store is not opened; Repair is the explicit recovery
+// path. Backups and other data should live outside the store directory.
+//
+// Keys must be [A-Za-z0-9_-], case-sensitive, at most 128 chars — the store is
+// designed for small keys (identities like int64 or UUID). Keys are mapped 1:1
+// to value filenames (key + ext), so the filename is always the key.
+// The extension must start with a dot, contain no path separators, and not be a
+// name the store uses itself (.new, .lock, .corrupt).
+//
+// The store is designed for small stores: every mutation rewrites the log in
+// full (O(n) read + write, n = total records), so very large logs are not
+// supported. There are no transactions or buckets — per-key atomicity only.
+//
+// After Close, in-memory reads (Len, Keys, Has, Since, LogModTime) serve the last
+// snapshot; file-backed operations (Get, Verify, FileModTime, Set and Cut)
+// return ErrClosed.
+//
+// The store lock is non-blocking and fail-fast: if another instance holds the
+// store, New, Set and Cut return ErrStoreLocked immediately. Retry with backoff
+// or handle the error.
 package kevlar
 
 import (
