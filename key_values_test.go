@@ -27,7 +27,7 @@ const (
 
 // mockStore returns a Store with a preloaded in-memory log persisted to disk,
 // with no value files. The log contains:
-// > create "1" @ts1, create "2" @ts2, update "2" @ts3, create "3" @ts4, cut "1" @ts5
+// > create "2" @ts2, update "2" @ts3, create "3" @ts4, cut "1" @ts5
 // so the effective key set is {"2", "3"}. All Since/Len/FileModTime
 // expectations are expressed against these records
 func mockStore(t *testing.T) *Store {
@@ -46,11 +46,6 @@ func mockStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { lockFile.Close() })
 	records := []*logRecord{
-		{
-			Ts: 1,
-			Mt: Create,
-			Id: "1",
-		},
 		{
 			Ts: 2,
 			Mt: Create,
@@ -230,7 +225,7 @@ func TestStore_SetHasGetCut(t *testing.T) {
 
 func TestStore_Since(t *testing.T) {
 	// expectations assume the mockStore log:
-	// create "1" @1, create "2" @2, update "2" @3, create "3" @4, cut "1" @5
+	// create "2" @2, update "2" @3, create "3" @4, cut "1" @5
 	// empty mts means all records
 	tests := []struct {
 		since int64
@@ -238,18 +233,18 @@ func TestStore_Since(t *testing.T) {
 		exp   map[string]MutationType
 	}{
 		{-1, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
-		{-1, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
-		{-1, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
+		{-1, []MutationType{Create}, map[string]MutationType{"2": Create, "3": Create}},
+		{-1, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{-1, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
 		{0, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
-		{0, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
-		{0, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
+		{0, []MutationType{Create}, map[string]MutationType{"2": Create, "3": Create}},
+		{0, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{0, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
 		{1, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
-		{1, []MutationType{Create}, map[string]MutationType{"1": Create, "2": Create, "3": Create}},
-		{1, []MutationType{Create, Update}, map[string]MutationType{"1": Create, "2": Update, "3": Create}},
+		{1, []MutationType{Create}, map[string]MutationType{"2": Create, "3": Create}},
+		{1, []MutationType{Create, Update}, map[string]MutationType{"2": Update, "3": Create}},
 		{1, []MutationType{Create, Update, Cut}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
 
 		{2, []MutationType{}, map[string]MutationType{"1": Cut, "2": Update, "3": Create}},
@@ -327,15 +322,15 @@ func TestStore_Len(t *testing.T) {
 	isNil(t, st, false)
 	n, err := st.Len()
 	errNil(t, err)
-	equalValues(t, n, 2) // create 1; create 2; update 2; create 3; cut 1 = [2,3]
+	equalValues(t, n, 2) // create 2; update 2; create 3; cut 1 = [2,3]
 }
 
 func TestStore_FileModTime(t *testing.T) {
 	start := timeNow()
 	st := mockStore(t)
 	// re-persist the mock log without adding a record (also exercises the
-	// writeLogRecord(nil) path); Set below then performs an Update for the
-	// preloaded key "1"
+	// writeLogRecord(nil) path); Set below then performs a Create for the
+	// preloaded key "1" (it is cut, so hasLocked is false)
 	errNil(t, st.writeLogRecord(nil))
 
 	errNil(t, st.Set("1", strings.NewReader("one")))
@@ -1582,6 +1577,43 @@ func TestStore_SinceNoMutationTypes(t *testing.T) {
 	}
 	sort.Strings(got)
 	equalValues(t, strings.Join(got, ","), "a,b")
+}
+
+// TestStore_SinceExcludesCutKey — a key created then cut: Since(ts, Create) must not
+// report it, otherwise a change-feed consumer fetches a key that no longer exists.
+func TestStore_SinceExcludesCutKey(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
+
+	errNil(t, st.Set("k", strings.NewReader("v")))
+	ts, err := st.LogModTime("k")
+	errNil(t, err)
+	errNil(t, st.Cut("k"))
+
+	res, err := st.Since(ts, Create)
+	errNil(t, err)
+	var got []string
+	for key := range res {
+		got = append(got, key)
+	}
+	equalValues(t, len(got), 0)
+}
+
+// TestStore_SinceAfterCutAndRecreate — a key re-created after a cut is live again:
+// it must be reported, the cut was superseded.
+func TestStore_SinceAfterCutAndRecreate(t *testing.T) {
+	st := newStore(t, filepath.Join(t.TempDir(), testDir), GobExt)
+
+	errNil(t, st.Set("k", strings.NewReader("v")))
+	errNil(t, st.Cut("k"))
+	errNil(t, st.Set("k", strings.NewReader("v2")))
+
+	res, err := st.Since(0, Create)
+	errNil(t, err)
+	var got []string
+	for key := range res {
+		got = append(got, key)
+	}
+	equalValues(t, strings.Join(got, ","), "k")
 }
 
 // TestStore_StoreLockFailFast — plan item 10 (decision)

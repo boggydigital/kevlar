@@ -1332,7 +1332,8 @@ func (st *Store) Cut(key string) error {
 // Since returns the effective mutation type per key for records at or after ts, filtered by
 // the given mutation types, or an error if the log cannot be read. With no mutation types,
 // all records are returned. The last matching record wins, so the returned set is a snapshot
-// of the effective state.
+// of the effective state. When filtered, a key whose last record is a Cut is only reported
+// when Cut is requested — a change-feed consumer must not be pointed at a dead key.
 func (st *Store) Since(ts int64, mts ...MutationType) (iter.Seq2[string, MutationType], error) {
 	st.mtx.RLock()
 	defer st.mtx.RUnlock()
@@ -1340,10 +1341,24 @@ func (st *Store) Since(ts int64, mts ...MutationType) (iter.Seq2[string, Mutatio
 	if err != nil {
 		return nil, err
 	}
+	// the last record per key is the effective state: a cut key is only reported
+	// when Cut is requested, so a change-feed consumer is never pointed at a key
+	// that no longer exists
+	last := make(map[string]*logRecord)
+	for _, lr := range snap.log {
+		last[lr.Id] = lr
+	}
 	results := make(map[string]MutationType)
 	for _, lr := range snap.log {
 		if lr.Ts >= ts && (len(mts) == 0 || slices.Contains(mts, lr.Mt)) {
 			results[lr.Id] = lr.Mt
+		}
+	}
+	if len(mts) > 0 && !slices.Contains(mts, Cut) {
+		for key, lr := range last {
+			if lr.Mt == Cut {
+				delete(results, key)
+			}
 		}
 	}
 	return maps.All(results), nil
