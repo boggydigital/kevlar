@@ -238,17 +238,28 @@ func Repair(dir, ext string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	st, err = st.repair()
+	if err != nil {
+		return nil, err
+	}
+	st.releaseStoreLock()
+	return st, nil
+}
 
+// repair rebuilds the log from the value files and reconciles the directory.
+// The caller owns the store lock: every error path calls st.cleanup (which
+// releases it), and the caller releases it on success.
+func (st *Store) repair() (*Store, error) {
 	report := &RecoveryReport{}
 
 	// routine maintenance: remove temp files left behind by interrupted writes
-	if err = st.removeTempFiles(); err != nil {
+	if err := st.removeTempFiles(); err != nil {
 		st.cleanup()
 		return nil, err
 	}
 
 	// load the log — a corrupt log is repaired; anything else is an error
-	err = st.loadLogRecords()
+	err := st.loadLogRecords()
 	if err != nil && !errors.Is(err, ErrLogCorrupt) {
 		st.cleanup()
 		return nil, err
@@ -284,8 +295,6 @@ func Repair(dir, ext string) (*Store, error) {
 	report.Dropped = append(report.Dropped, reconcileReport.Dropped...)
 	report.Deleted = append(report.Deleted, reconcileReport.Deleted...)
 	st.report = report
-
-	st.releaseStoreLock()
 	return st, nil
 }
 

@@ -2012,3 +2012,165 @@ func TestStore_CrashCreate(t *testing.T) {
 		}
 	}
 }
+
+// TestStore_CrashCut — crash at every operation of the Cut (before and after
+// executing it), then reopen with the real fs and check the invariants: every
+// live record's file exists and verifies, and no temp files remain.
+func TestStore_CrashCut(t *testing.T) {
+	for crashAt := 1; crashAt <= 12; crashAt++ {
+		for _, crashAfter := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash@%d-after=%t", crashAt, crashAfter), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), testDir)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+
+				// first Set: must succeed
+				st0, err := New(dir, GobExt)
+				errNil(t, err)
+				err = st0.Set("key", strings.NewReader("aaa"))
+				errNil(t, err)
+				err = st0.Close()
+				errNil(t, err)
+
+				// Cut: crash at the given operation
+				st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+					return &flakyFsys{
+						inner:      &rootFsys{root: root},
+						mode:       "crash",
+						at:         crashAt,
+						crashAfter: crashAfter,
+					}
+				})
+
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							equalValues(t, r == errCrash, true)
+						}
+					}()
+					err := st.Cut("key")
+					errNil(t, err)
+				}()
+
+				// reopen with the real fs and check the invariants
+				st2 := reopenStore(t, dir)
+				defer st2.Close()
+
+				n, err := st2.Len()
+				errNil(t, err)
+				keys, err := st2.Keys()
+				errNil(t, err)
+				live := 0
+				for key := range keys {
+					live++
+					err := st2.Verify(key)
+					errNil(t, err)
+				}
+				equalValues(t, n, live)
+
+				// the key is either absent (the Cut completed or was reconciled)
+				// or present and valid
+				has, err := st2.Has("key")
+				errNil(t, err)
+				if has {
+					rc, err := st2.Get("key")
+					errNil(t, err)
+					data, err := io.ReadAll(rc)
+					errNil(t, err)
+					errNil(t, rc.Close())
+					equalValues(t, string(data), "aaa")
+				}
+
+				// no temp files remain
+				entries, err := st2.fs.ReadDir()
+				errNil(t, err)
+				for _, e := range entries {
+					name := e.Name()
+					if strings.HasSuffix(name, newExt) {
+						t.Errorf("temp file left behind: %s", name)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestStore_CrashRepair — crash at every operation of the repair pass (before
+// and after executing it), then reopen with the real fs and check the invariants:
+// the key is live and verifies, and no temp files remain.
+func TestStore_CrashRepair(t *testing.T) {
+	for crashAt := 1; crashAt <= 22; crashAt++ {
+		for _, crashAfter := range []bool{false, true} {
+			t.Run(fmt.Sprintf("crash@%d-after=%t", crashAt, crashAfter), func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), testDir)
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+
+				// first Set: must succeed
+				st0, err := New(dir, GobExt)
+				errNil(t, err)
+				err = st0.Set("key", strings.NewReader("aaa"))
+				errNil(t, err)
+				err = st0.Close()
+				errNil(t, err)
+
+				// truncate the log mid-stream to corrupt it
+				data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
+				errNil(t, err)
+				err = os.WriteFile(filepath.Join(dir, logRecordsFilename), data[:len(data)/2], 0644)
+				errNil(t, err)
+
+				// the repair pass: crash at the given operation
+				st := newFlakyStore(t, dir, func(root *os.Root) fsys {
+					return &flakyFsys{
+						inner:      &rootFsys{root: root},
+						mode:       "crash",
+						at:         crashAt,
+						crashAfter: crashAfter,
+					}
+				})
+
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							equalValues(t, r == errCrash, true)
+						}
+					}()
+					_, err := st.repair()
+					errNil(t, err)
+				}()
+
+				// reopen with the real fs and check the invariants
+				st2 := reopenStore(t, dir)
+				defer st2.Close()
+
+				n, err := st2.Len()
+				errNil(t, err)
+				equalValues(t, n, 1)
+				has, err := st2.Has("key")
+				errNil(t, err)
+				equalValues(t, has, true)
+				err = st2.Verify("key")
+				errNil(t, err)
+				rc, err := st2.Get("key")
+				errNil(t, err)
+				data, err = io.ReadAll(rc)
+				errNil(t, err)
+				errNil(t, rc.Close())
+				equalValues(t, string(data), "aaa")
+
+				// no temp files remain
+				entries, err := st2.fs.ReadDir()
+				errNil(t, err)
+				for _, e := range entries {
+					name := e.Name()
+					if strings.HasSuffix(name, newExt) {
+						t.Errorf("temp file left behind: %s", name)
+					}
+				}
+			})
+		}
+	}
+}
