@@ -3,8 +3,9 @@
 // Package kevlar is a minimal filesystem-backed key-value store.
 //
 // The store owns the directory: at startup it removes temp files left behind by
-// interrupted writes. If the directory state needs recovery — a corrupt log, a
-// missing log with value files, stale records or orphans — New returns
+// interrupted writes, but only those older than an hour — a younger one may
+// belong to an in-flight Set. If the directory state needs recovery — a corrupt
+// log, a missing log with value files, stale records or orphans — New returns
 // ErrRepairRequired and the store is not opened; Repair is the explicit recovery
 // path. Backups and other data should live outside the store directory.
 //
@@ -109,20 +110,14 @@ func validateExt(ext string) error {
 	return nil
 }
 
-// open connects to the store at dir and returns a healthy instance. The store owns the
-// directory: it removes temp files left behind by interrupted writes and repairs the log
-// against the value files — a value file newer than the log is an interrupted Set and is
-// adopted, an orphan older than the log is an interrupted Cut and is deleted, and a live
-// record whose file is gone is dropped. Backups and other data should live outside the
-// store directory.
-//
-// If repair is true and the log is corrupt, the corrupt log is quarantined and the log is
-// rebuilt from the surviving value files before the instance is returned; a healthy log is a
-// no-op. If another instance holds the store lock, open returns ErrStoreLocked immediately.
-// On every error path the store lock is released and the files are closed.
 // connect opens the directory and takes the store lock.
 // The store holds everything needed for cleanup: the filesystem handle (which
 // wraps the root) and the lock file.
+// The caller owns the store lock until it is released: New runs its confirm
+// passes and Repair its recovery pass under it, so no other instance can be
+// mid-mutation while the directory is checked or repaired.
+// If another instance holds the store lock, connect returns ErrStoreLocked
+// immediately. On every error path the files are closed.
 func connect(dir, ext string) (*Store, error) {
 	if err := validateExt(ext); err != nil {
 		return nil, err
@@ -155,8 +150,8 @@ func connect(dir, ext string) (*Store, error) {
 		lockFile: lockFile,
 	}
 
-	// hold the store lock through the load and reconcile pass so no other
-	// instance can be mid-mutation while we clean up
+	// hold the store lock through the startup passes so no other instance
+	// can be mid-mutation while the directory is checked or repaired
 	if err = st.acquireStoreLock(); err != nil {
 		lockFile.Close()
 		root.Close()
@@ -175,11 +170,12 @@ func (st *Store) cleanup() {
 
 // New connects a new local key value storage at the specified directory and will use the
 // specified extension for the value files.
-// The store owns the directory: at startup it removes temp files left behind by interrupted
-// writes. If the directory state needs recovery — a corrupt log, a missing log with value
-// files, stale records or orphans — New returns ErrRepairRequired and the store is not
-// opened; Repair is the explicit recovery path. Backups and other data should live outside
-// the store directory.
+// The store owns the directory: at startup it removes temp files left behind by
+// interrupted writes, but only those older than an hour — a younger one may
+// belong to an in-flight Set. If the directory state needs recovery — a corrupt log, a
+// missing log with value files, stale records or orphans — New returns
+// ErrRepairRequired and the store is not opened; Repair is the explicit recovery path.
+// Backups and other data should live outside the store directory.
 //
 // The extension must start with a dot, contain no path separators, and not be a name the
 // store uses itself (.new, .lock, .corrupt).
