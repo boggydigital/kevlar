@@ -5,6 +5,7 @@ package kevlar
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -1066,6 +1067,57 @@ func TestStore_EmptyLogRepair(t *testing.T) {
 	errNil(t, err)
 }
 
+// TestStore_TrailingGarbage — a log with trailing bytes after the valid message
+// is corrupt: the store is not opened
+func TestStore_TrailingGarbage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+
+	err = st.Set("a", strings.NewReader("aaa"))
+	errNil(t, err)
+	err = st.Close()
+	errNil(t, err)
+
+	// append trailing garbage after the valid message
+	data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
+	errNil(t, err)
+	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), append(data, []byte("junk")...), 0644)
+	errNil(t, err)
+
+	// New fails loudly with ErrRepairRequired
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
+}
+
+// TestStore_WrongType — a log written with a different type is corrupt
+func TestStore_WrongType(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+
+	err = st.Set("a", strings.NewReader("aaa"))
+	errNil(t, err)
+	err = st.Close()
+	errNil(t, err)
+
+	// overwrite the log with a valid gob stream of the wrong type
+	buf := new(bytes.Buffer)
+	if err := gob.NewEncoder(buf).Encode("not a log"); err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), buf.Bytes(), 0644)
+	errNil(t, err)
+
+	// New fails loudly with ErrRepairRequired
+	st2, err := New(dir, GobExt)
+	isNil(t, st2, true)
+	errNonNil(t, err)
+	equalValues(t, errors.Is(err, ErrRepairRequired), true)
+}
+
 func TestStore_Repair(t *testing.T) {
 	// a corrupt log is detected by New; Repair quarantines
 	// it and rebuilds the log from the value files
@@ -1431,6 +1483,45 @@ func TestStore_LogIdentityInode(t *testing.T) {
 	equalValues(t, has, true)
 	err = st3.Verify("key")
 	errNil(t, err)
+}
+
+// TestStore_TwoInstancesSerialize — two instances on the same dir must serialize
+// their mutations: each Set reloads the log from disk inside the flock, so both
+// keys survive.
+func TestStore_TwoInstancesSerialize(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st1 := newStore(t, dir, GobExt)
+	st2 := newStore(t, dir, GobExt)
+
+	err := st1.Set("x", strings.NewReader("from st1"))
+	errNil(t, err)
+	err = st2.Set("y", strings.NewReader("from st2"))
+	errNil(t, err)
+
+	// a fresh instance must see both keys — the first instance's log was not clobbered
+	st3 := newStore(t, dir, GobExt)
+	has, err := st3.Has("x")
+	errNil(t, err)
+	equalValues(t, has, true)
+	has, err = st3.Has("y")
+	errNil(t, err)
+	equalValues(t, has, true)
+
+	// both instances can keep writing their own keys in any order
+	err = st1.Set("z", strings.NewReader("from st1 again"))
+	errNil(t, err)
+	err = st2.Set("w", strings.NewReader("from st2 again"))
+	errNil(t, err)
+
+	st4 := newStore(t, dir, GobExt)
+	n, err := st4.Len()
+	errNil(t, err)
+	equalValues(t, n, 4)
+	for _, key := range []string{"x", "y", "z", "w"} {
+		has, err = st4.Has(key)
+		errNil(t, err)
+		equalValues(t, has, true)
+	}
 }
 
 // TestStore_ReconcileConfinedToRoot — plan item 3
