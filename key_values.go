@@ -226,7 +226,7 @@ func New(dir, ext string) (*Store, error) {
 // Any ext-suffixed file in the directory is treated as a live value: key = filename sans
 // extension, hash = computed from content, ts = file mtime (the original timestamps are
 // unrecoverable).
-// A file whose stem is not a valid key aborts the repair.
+// A file whose stem is not a valid key can never be a value file and is ignored.
 // The store is reopened and returned healthy; a healthy log is a no-op.
 // The recovery report is available via Store.Recovered: adopted keys, dropped keys
 // and deleted orphans.
@@ -516,6 +516,11 @@ func (st *Store) releaseStoreLock() {
 // is not clearly older than the log is rehashed rather than trusted.
 const mtimeTolerance = time.Millisecond
 
+// tempFileMaxAge is the age after which a temp file is considered abandoned:
+// a younger one may belong to an in-flight Set, whose phase 1 streams the
+// payload to the temp file outside the store lock
+const tempFileMaxAge = time.Hour
+
 // hashFile returns the SHA-256 of the file's contents.
 func (st *Store) hashFile(name string) ([]byte, error) {
 	f, err := st.fs.Open(name)
@@ -548,6 +553,16 @@ func (st *Store) removeTempFiles() error {
 		stem := strings.TrimSuffix(name, newExt)
 		if name == logRecordsFilename+newExt ||
 			(st.ext != "" && strings.HasSuffix(stem, st.ext)) {
+			// a young temp file may belong to an in-flight Set: phase 1 streams
+			// the payload to it outside the store lock, so deleting it would
+			// fail that commit
+			stat, err := st.fs.Stat(name)
+			if err != nil {
+				continue
+			}
+			if time.Since(stat.ModTime()) < tempFileMaxAge {
+				continue
+			}
 			if err := st.fs.Remove(name); err != nil {
 				return err
 			}
@@ -602,7 +617,11 @@ func (st *Store) confirmCleanState() error {
 		if st.ext == "" || !strings.HasSuffix(name, st.ext) {
 			continue
 		}
-		key := strings.TrimSuffix(name, st.ext)
+		key, err := st.validateKey(strings.TrimSuffix(name, st.ext))
+		if err != nil {
+			// not a file this store could have created: ignore it
+			continue
+		}
 		stat, err := st.fs.Stat(name)
 		if err != nil {
 			continue
@@ -642,7 +661,12 @@ func (st *Store) confirmCleanState() error {
 // file before writing the log, so a file newer than the log is a renamed value
 // whose log write never happened. Such files are rehashed and adopted.
 // Orphans from an interrupted Cut are older than the log and are deleted.
-// Stale records (a live record whose file is gone) are dropped.
+// Stale records (a live record whose file is gone) are dropped. Files whose
+// stem is not a valid key can never be value files and are ignored.
+// Each adopted, dropped or deleted key is written with its own full log
+// rewrite, so repairing a store with many orphans is O(n²) in log writes —
+// acceptable for the small stores this package targets. The corrupt-log path
+// batches instead: rebuildLog collects the records for a single write.
 func (st *Store) reconcile() (*RecoveryReport, error) {
 	report := &RecoveryReport{}
 	entries, err := st.fs.ReadDir()
@@ -688,7 +712,11 @@ func (st *Store) reconcile() (*RecoveryReport, error) {
 		if st.ext == "" || !strings.HasSuffix(name, st.ext) {
 			continue
 		}
-		key := strings.TrimSuffix(name, st.ext)
+		key, err := st.validateKey(strings.TrimSuffix(name, st.ext))
+		if err != nil {
+			// not a file this store could have created: ignore it
+			continue
+		}
 		stat, err := st.fs.Stat(name)
 		if err != nil {
 			continue
@@ -776,7 +804,7 @@ func (st *Store) quarantineLog() error {
 // This includes orphans: a crashed Set whose value was written but whose record
 // never made it to the log.
 // Resurrecting them is better than deleting them.
-// A file whose stem is not a valid key aborts the repair.
+// A file whose stem is not a valid key can never be a value file and is ignored.
 // Temp files and the quarantine file are skipped; temp files are removed at connection
 func (st *Store) rebuildLog(report *RecoveryReport) (logRecords, error) {
 	entries, err := st.fs.ReadDir()
@@ -797,7 +825,8 @@ func (st *Store) rebuildLog(report *RecoveryReport) (logRecords, error) {
 		}
 		key, err := st.validateKey(strings.TrimSuffix(name, st.ext))
 		if err != nil {
-			return nil, err
+			// not a file this store could have created: ignore it
+			continue
 		}
 		f, err := st.fs.Open(name)
 		if err != nil {

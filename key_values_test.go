@@ -859,6 +859,8 @@ func TestStore_StartupReconcile(t *testing.T) {
 	err = os.WriteFile(filepath.Join(dir, "user.new"), []byte("data"), 0644)
 	errNil(t, err)
 
+	backdateTempFiles(t, dir)
+
 	st2 := reopenStore(t, dir)
 
 	// the temp file is gone; the regular key and user data survive
@@ -1030,6 +1032,92 @@ func TestStore_KeyTooLong(t *testing.T) {
 	n, err = st.Len()
 	errNil(t, err)
 	equalValues(t, n, 1)
+}
+
+// TestStore_InvalidKeyFileIgnored — a file whose stem is not a valid key can
+// never be a value file (Set validates keys), so the store ignores it instead
+// of treating it as an orphan: New tolerates it, and Repair does not adopt it
+// into a record no method can reach
+func TestStore_InvalidKeyFileIgnored(t *testing.T) {
+	t.Run("New tolerates a stray file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), testDir)
+		st := newStore(t, dir, GobExt)
+		errNil(t, st.Set("good", strings.NewReader("aaa")))
+		errNil(t, st.Close())
+
+		stray := "my.file" + GobExt
+		errNil(t, os.WriteFile(filepath.Join(dir, stray), []byte("stray"), 0644))
+
+		st2, err := New(dir, GobExt)
+		errNil(t, err)
+		defer st2.Close()
+
+		n, err := st2.Len()
+		errNil(t, err)
+		equalValues(t, n, 1)
+		// the stray file is untouched
+		_, err = os.Stat(filepath.Join(dir, stray))
+		errNil(t, err)
+	})
+
+	t.Run("Repair ignores a stray file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), testDir)
+		st := newStore(t, dir, GobExt)
+		errNil(t, st.Set("good", strings.NewReader("aaa")))
+		errNil(t, st.Close())
+
+		stray := "my.file" + GobExt
+		errNil(t, os.WriteFile(filepath.Join(dir, stray), []byte("stray"), 0644))
+
+		st2, err := Repair(dir, GobExt)
+		errNil(t, err)
+		defer st2.Close()
+
+		n, err := st2.Len()
+		errNil(t, err)
+		equalValues(t, n, 1)
+		keys, err := st2.Keys()
+		errNil(t, err)
+		for key := range keys {
+			if key == "my.file" {
+				t.Errorf("stray file adopted as key %q", key)
+			}
+		}
+		// the stray file is untouched
+		_, err = os.Stat(filepath.Join(dir, stray))
+		errNil(t, err)
+	})
+
+	t.Run("Repair with a corrupt log ignores a stray file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), testDir)
+		st := newStore(t, dir, GobExt)
+		errNil(t, st.Set("good", strings.NewReader("aaa")))
+		errNil(t, st.Close())
+
+		stray := "my.file" + GobExt
+		errNil(t, os.WriteFile(filepath.Join(dir, stray), []byte("stray"), 0644))
+
+		// corrupt the log (torn write: truncated mid-stream)
+		data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
+		errNil(t, err)
+		err = os.WriteFile(filepath.Join(dir, logRecordsFilename), data[:len(data)/2], 0644)
+		errNil(t, err)
+
+		// rebuildLog skips the stray file instead of aborting the repair
+		st2, err := Repair(dir, GobExt)
+		errNil(t, err)
+		defer st2.Close()
+
+		n, err := st2.Len()
+		errNil(t, err)
+		equalValues(t, n, 1)
+		has, err := st2.Has("good")
+		errNil(t, err)
+		equalValues(t, has, true)
+		// the stray file is untouched
+		_, err = os.Stat(filepath.Join(dir, stray))
+		errNil(t, err)
+	})
 }
 
 func TestStore_EmptyLogRepair(t *testing.T) {
@@ -1497,6 +1585,41 @@ func TestStore_TwoInstancesSerialize(t *testing.T) {
 		errNil(t, err)
 		equalValues(t, has, true)
 	}
+}
+
+// TestStore_FreshTempFileSurvivesNew — a temp file younger than tempFileMaxAge
+// may belong to an in-flight Set: phase 1 streams the payload to it outside the
+// store lock, so another instance's New must spare it. Only aged temps are
+// certainly abandoned and removed
+func TestStore_FreshTempFileSurvivesNew(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st := newStore(t, dir, GobExt)
+	defer st.Close()
+
+	// a fresh temp file, as an in-flight Set's phase 1 would leave it
+	fresh := "key.deadbeef" + GobExt + newExt
+	errNil(t, os.WriteFile(filepath.Join(dir, fresh), []byte("partial"), 0644))
+
+	// another instance opening the store must not delete it
+	st2, err := New(dir, GobExt)
+	errNil(t, err)
+	defer st2.Close()
+	_, err = os.Stat(filepath.Join(dir, fresh))
+	errNil(t, err)
+
+	// an aged temp file is abandoned: the next New removes it
+	aged := "old.cafe" + GobExt + newExt
+	errNil(t, os.WriteFile(filepath.Join(dir, aged), []byte("partial"), 0644))
+	old := time.Now().Add(-2 * tempFileMaxAge)
+	errNil(t, os.Chtimes(filepath.Join(dir, aged), old, old))
+
+	st3, err := New(dir, GobExt)
+	errNil(t, err)
+	defer st3.Close()
+	_, err = os.Stat(filepath.Join(dir, aged))
+	equalValues(t, os.IsNotExist(err), true)
+	_, err = os.Stat(filepath.Join(dir, fresh))
+	errNil(t, err)
 }
 
 // TestStore_ReconcileConfinedToRoot — plan item 3
@@ -1995,6 +2118,21 @@ func newFlakyStore(t *testing.T, dir string, build func(root *os.Root) fsys) *St
 	}
 }
 
+// backdateTempFiles ages the temp files in dir beyond tempFileMaxAge so the
+// age-based cleanup removes them: a crash leaves temp files with a fresh mtime,
+// and removeTempFiles spares young temps that may belong to an in-flight Set
+func backdateTempFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	errNil(t, err)
+	old := time.Now().Add(-2 * tempFileMaxAge)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), newExt) {
+			errNil(t, os.Chtimes(filepath.Join(dir, e.Name()), old, old))
+		}
+	}
+}
+
 // TestStore_FailInjection — plan item 4 (decision)
 // A failing rename must surface as an error and leave the store consistent:
 // no record, no value file.
@@ -2069,6 +2207,8 @@ func TestStore_CrashSet(t *testing.T) {
 					err := st.Set("key", strings.NewReader("bbb"))
 					errNil(t, err)
 				}()
+
+				backdateTempFiles(t, dir)
 
 				// reopen with the real fs and check the invariants
 				st2 := reopenStore(t, dir)
@@ -2192,6 +2332,8 @@ func TestStore_CrashCut(t *testing.T) {
 					errNil(t, err)
 				}()
 
+				backdateTempFiles(t, dir)
+
 				// reopen with the real fs and check the invariants
 				st2 := reopenStore(t, dir)
 				defer st2.Close()
@@ -2280,6 +2422,8 @@ func TestStore_CrashRepair(t *testing.T) {
 					_, err := st.repair()
 					errNil(t, err)
 				}()
+
+				backdateTempFiles(t, dir)
 
 				// reopen with the real fs and check the invariants
 				st2 := reopenStore(t, dir)
