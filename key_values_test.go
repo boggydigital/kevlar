@@ -1480,24 +1480,38 @@ func TestStore_KeyCaseSensitive(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestStore_StaleTempFileDifferentLength — plan item 1 (O_TRUNC)
-// Regression test: a crashed write leaves a .new temp file behind; a later
-// Set of a shorter value must truncate it, not leave trailing bytes behind
-// the new content. Passes already (O_TRUNC fix applied).
+// Regression test: the log temp file (_log.gob.new) is reused across writes,
+// so a crashed log write can leave a stale one behind. The next log write must
+// truncate it (O_TRUNC), not leave trailing bytes behind the new content.
+// Value temp files are unique per write, so the reused log temp file is the
+// one that exercises truncation.
 func TestStore_StaleTempFileDifferentLength(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
 	st := newStore(t, dir, GobExt)
 
-	// plant a stale temp file longer than the value we will write
-	err := os.WriteFile(filepath.Join(dir, "key.gob.new"), []byte(strings.Repeat("x", 4096)), 0644)
+	// plant a stale log temp file longer than the next log write
+	err := os.WriteFile(filepath.Join(dir, logRecordsFilename+newExt), []byte(strings.Repeat("x", 4096)), 0644)
 	errNil(t, err)
 
 	err = st.Set("key", strings.NewReader("short"))
 	errNil(t, err)
 
-	// the value file must contain exactly the new content
-	data, err := os.ReadFile(filepath.Join(dir, "key.gob"))
+	// the log must be exactly the new gob stream: the stale temp file was
+	// truncated, so no trailing bytes carry over into the log
+	data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
 	errNil(t, err)
-	equalValues(t, string(data), "short")
+	r := bytes.NewReader(data)
+	var records logRecords
+	dec := gob.NewDecoder(r)
+	err = dec.Decode(&records)
+	errNil(t, err)
+	equalValues(t, len(records), 1)
+	equalValues(t, records[0].Id, "key")
+	// the decoder must have consumed the whole file: trailing bytes from the
+	// stale temp file would leave unread data behind
+	equalValues(t, r.Len(), 0)
+
+	// the value is intact
 	err = st.Verify("key")
 	errNil(t, err)
 }
