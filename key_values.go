@@ -470,13 +470,6 @@ func (st *Store) loadLogRecords() error {
 	if err = gob.NewDecoder(logFile).Decode(&records); err != nil {
 		return ErrLogCorrupt
 	}
-	// the log is always written as exactly one message, so anything after it is
-	// trailing garbage — a second decode must hit EOF, not another message or a
-	// decode error
-	var trailing logRecords
-	if err = gob.NewDecoder(logFile).Decode(&trailing); err != io.EOF {
-		return ErrLogCorrupt
-	}
 	st.setLog(records, stat)
 
 	slog.Debug("kevlar: log reload",

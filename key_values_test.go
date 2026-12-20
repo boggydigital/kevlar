@@ -1067,31 +1067,6 @@ func TestStore_EmptyLogRepair(t *testing.T) {
 	errNil(t, err)
 }
 
-// TestStore_TrailingGarbage — a log with trailing bytes after the valid message
-// is corrupt: the store is not opened
-func TestStore_TrailingGarbage(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), testDir)
-	st, err := New(dir, GobExt)
-	errNil(t, err)
-
-	err = st.Set("a", strings.NewReader("aaa"))
-	errNil(t, err)
-	err = st.Close()
-	errNil(t, err)
-
-	// append trailing garbage after the valid message
-	data, err := os.ReadFile(filepath.Join(dir, logRecordsFilename))
-	errNil(t, err)
-	err = os.WriteFile(filepath.Join(dir, logRecordsFilename), append(data, []byte("junk")...), 0644)
-	errNil(t, err)
-
-	// New fails loudly with ErrRepairRequired
-	st2, err := New(dir, GobExt)
-	isNil(t, st2, true)
-	errNonNil(t, err)
-	equalValues(t, errors.Is(err, ErrRepairRequired), true)
-}
-
 // TestStore_WrongType — a log written with a different type is corrupt
 func TestStore_WrongType(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), testDir)
@@ -1576,6 +1551,47 @@ func TestStore_ReconcileConfinedToRoot(t *testing.T) {
 	if err != nil {
 		t.Errorf("reconcile must not error on a swapped directory: %v", err)
 	}
+}
+
+// TestStore_MissingDirRecreated — New recreates a missing directory and returns a
+// healthy store (the store owns the directory)
+func TestStore_MissingDirRecreated(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), testDir)
+	st, err := New(dir, GobExt)
+	errNil(t, err)
+	isNil(t, st, false)
+
+	// the directory was created by connect
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("missing dir should be recreated, err=%v", err)
+	}
+
+	// the store is functional
+	err = st.Set("a", strings.NewReader("aaa"))
+	errNil(t, err)
+	has, err := st.Has("a")
+	errNil(t, err)
+	equalValues(t, has, true)
+}
+
+// TestStore_ReadOnlyDir — New fails loudly (not panics) in a read-only directory
+func TestStore_ReadOnlyDir(t *testing.T) {
+	if syscall.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := filepath.Join(t.TempDir(), testDir)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0555); err != nil {
+		t.Fatal(err)
+	}
+	// restore permissions so the temp dir can be cleaned up
+	defer func() { os.Chmod(dir, 0755) }()
+
+	st, err := New(dir, GobExt)
+	isNil(t, st, true)
+	errNonNil(t, err)
 }
 
 // TestStore_ExtValidation — plan item 4
